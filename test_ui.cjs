@@ -4,15 +4,18 @@ const fs = require('node:fs');
 const {JSDOM} = require('jsdom');
 const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
 
-async function testComposer(wide) {
+async function testControls(wide) {
   const calls = [];
+  let mouseGate, stateGate;
   const page = new JSDOM(html, {
     url: 'http://localhost:8765/#000000', runScripts: 'dangerously', pretendToBeVisual: true,
     beforeParse(w) {
       w.matchMedia = () => ({matches: wide, addEventListener() {}});
       w.fetch = async (path, options) => {
         if (path !== '/state') calls.push([path, ...JSON.parse(options.body)]);
-        return {ok: true, json: async () => ({ready: true, on: true, pending: true, version: '0.0.2'})};
+        if (path === '/mouse' && mouseGate) await mouseGate;
+        if (path === '/state' && stateGate) await stateGate;
+        return {ok: true, json: async () => ({ready: true, on: true, pending: true, drag: false, version: '0.0.3'})};
       };
     }
   });
@@ -27,6 +30,74 @@ async function testComposer(wide) {
   }
   try {
     await new Promise(resolve => setImmediate(resolve));
+    const doc = page.window.document;
+    doc.querySelector('[data-name="A"]').click();
+    const pad = $('pad');
+    pad.setPointerCapture = () => {};
+    const start = {pointerId: 1, clientX: 60, clientY: 50};
+    pad.onpointerdown(start);
+    pad.onpointermove({...start, clientX: 80, clientY: 30});
+    pad.onpointerup({...start, type: 'pointerup'});
+    $('drag').click();
+    $('drag').click();
+    doc.querySelector('[data-click="1"]').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.splice(0), [
+      ['/key',4,0], ['/mouse',0,33,-33,0], ['/mouse',1,0,0,0],
+      ['/mouse',0,0,0,0], ['/click',1]
+    ]);
+    // Simulate USB backpressure while dragging. Never replay stale motion
+    // after a timeout, and keep the button release in either case.
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    for (const timeout of [false, true]) {
+      $('drag').click();
+      await settle();
+      let finish;
+      mouseGate = new Promise((resolve,reject) => {
+        finish = () => timeout ? reject(Error('USB timeout')) : resolve();
+      });
+      pad.onpointerdown(start);
+      for(let i=1;i<=20;i++){
+        pad.onpointermove({...start,clientX:start.clientX+i*20});
+        page.window.flush();
+        await settle();
+      }
+      pad.onpointerup({...start,type:'pointerup'});
+      $('drag').click();
+      assert.deepEqual(calls.splice(0), [['/mouse',1,0,0,0],['/mouse',1,33,0,0]]);
+      mouseGate = null;
+      finish();
+      await settle();
+      if (!timeout) assert.deepEqual(calls.shift(), ['/mouse',1,127,0,0]);
+      assert.deepEqual(calls.splice(0), [['/mouse',0,0,0,0]]);
+    }
+    // A round trip while another request is in flight has no net movement.
+    // Neither a delayed nor a concurrent state poll may cancel the drag.
+    let finishMouse, finishPoll;
+    stateGate = new Promise(resolve => {finishPoll = resolve});
+    const oldPoll = page.window.refresh();
+    stateGate = null;
+    mouseGate = new Promise(resolve => {finishMouse = resolve});
+    $('drag').click();
+    await page.window.refresh();
+    assert.equal($('drag').textContent, '松开');
+    pad.onpointerdown(start);
+    for(const offset of [60,120,60,0]){
+      pad.onpointermove({...start,clientX:start.clientX+offset});
+      page.window.flush();
+    }
+    pad.onpointerup({...start,type:'pointerup'});
+    mouseGate = null;
+    finishMouse();
+    await settle();
+    finishPoll();
+    await oldPoll;
+    assert.equal($('drag').textContent, '松开');
+    Object.defineProperty(doc, 'hidden', {value:true, configurable:true});
+    doc.dispatchEvent(new page.window.Event('visibilitychange'));
+    delete doc.hidden;
+    await settle();
+    assert.deepEqual(calls.splice(0), [['/mouse',1,0,0,0],['/mouse',0,0,0,0]]);
     assert(!$('edit').hidden);
     $('edit').click();
     assert(!$('composer').hidden);
@@ -99,4 +170,4 @@ async function testComposer(wide) {
     page.window.close();
   }
 }
-testComposer(false).then(() => testComposer(true)).catch(e => {console.error(e); process.exitCode = 1});
+testControls(false).then(() => testControls(true)).catch(e => {console.error(e); process.exitCode = 1});

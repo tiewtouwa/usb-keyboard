@@ -18,6 +18,14 @@ description: 在已 root 的 Android 手机 Linux chroot 中，探测 USB Gadget
 - 用 `./keyboard status` 区分服务运行、键鼠已绑定、主机已配置。只有键鼠已绑定且状态为 `configured` 才表示电脑接受了该配置。由用户在目标电脑验证实际输入，状态检查不需要发送按键。
 - 网页「退出键鼠」保留网页服务。用户要求停止整个服务或恢复异常退出留下的绑定时，执行 `./keyboard stop`，用 probe 对照原控制器和绑定。恢复异常时保留运行状态文件，报告具体失败项。
 
+## 单接口兼容模式
+
+鼠标持续超时且第二个输入端点异常时，可选用共享 HID 接口。确认用户允许切换、可从手机本地操作并说明有线 ADB 和文件传输会中断。先停止旧服务并核对原绑定。用 `USB_KEYBOARD_COMBINED=1 ./keyboard check` 验证单个描述符，再用 `USB_KEYBOARD_COMBINED=1 ./keyboard start` 启动网页，用户要求立即启用时追加 `--enable`。重新提供本次快捷链接。该模式用报告 ID 1 和 2 区分键盘与鼠标，不支持 BIOS 启动协议。以后重启需重新指定变量，默认仍使用双接口。
+
+## USB 全速排查
+
+若 `./keyboard status` 显示已配置且为高速，输入时主机反复重新配置设备，可测试 `USB_KEYBOARD_FULL_SPEED=1 ./keyboard start`。沿用单接口时同时指定 `USB_KEYBOARD_COMBINED=1`。先确认用户允许切换、可从手机本地操作，说明有线 ADB 和文件传输会中断，再停止旧服务、核对原绑定。仅在用户要求立即启用时追加 `--enable`。启用后用 status 确认实际速率是否为 `full-speed`，由用户验证输入。该选项需要备用 Gadget 提供 `max_speed`，退出键鼠时恢复原值，重启服务后需重新指定变量。
+
 ## 发送文字
 
 在「文字」面板选择接收端系统，支持手机输入法听写。英文逐键输入选「英文直打」，接收端切到美式英文键盘，关闭大写锁定。中文切回对应系统的输入方式。按 README 的「发送整段文字」检查目标应用和输入源，Windows 默认使用「微软拼音（免 Alt）」，电脑需使用微软拼音中文全拼、开启 V 模式、关闭大写锁定。Notepad++ 等应用触发快捷键时，先请用户在空白文档中试打 `vuc4f60` 再按空格，确认得到「你」。仅「Alt + 小键盘」方式需要 EnableHexNumpad 与 Num Lock。macOS 需要 Unicode Hex Input，Linux 需要应用支持 Ctrl+Shift+U。建议用户先在空白编辑器试发短句。服务只能确认按键发送，不能确认电脑显示的文字。

@@ -1,4 +1,4 @@
-# USB Keyboard · 手机 USB 键鼠 v0.0.2
+# USB Keyboard · 手机 USB 键鼠 v0.0.3
 
 让已 root 的 Android 手机通过 USB 数据线充当电脑的键盘和鼠标。手机浏览器提供单页 QWERTY 键盘、方向键、功能键、触控板和鼠标栏。电脑使用标准 HID 接口，使用时无需安装配套应用、连接 Wi-Fi 或开启 ADB。
 
@@ -50,6 +50,35 @@ export USB_KEYBOARD_CONFIGFS='/实际挂载点'
 
 前两项分别来自 `controllers[].name` 和 `gadgets[].name`，第三项是包含 `usb_gadget` 子目录的挂载点。只需设置存在歧义或默认无法发现的项。要让正在运行的服务改用新参数，先停止服务，再从已设置参数的终端启动。
 
+### 单接口兼容模式
+
+如果电脑已连接但鼠标持续超时，尤其是内核报告第二个输入端点故障时，可从手机本地运行以下命令。停止服务会恢复原 USB 模式，重新启用键鼠会中断有线 ADB 和文件传输。
+
+```sh
+./keyboard stop
+USB_KEYBOARD_COMBINED=1 ./keyboard check
+USB_KEYBOARD_COMBINED=1 ./keyboard start
+```
+
+打开新的快捷链接并点「启用键鼠」。该模式用一个 HID 接口，键盘和鼠标报告分别在原数据前加一个字节的报告 ID 1 和 2。它不提供 BIOS 启动协议。服务重启时需再次指定变量，省略变量则使用默认双接口。网页「退出键鼠」后再次启用会沿用当前服务的模式。
+
+### USB 全速排查
+
+如果鼠标动一下就停，页面仍显示已连接，可检查输入时内核日志中是否反复交替出现 `End Point Request ERROR: -108` 和 `USB_STATE=CONFIGURED`。网页会合并积压的触控板位移并在请求失败后丢弃待发位移，保留松开操作。若 USB 仍反复重新配置，可单独测试 USB 全速（`full-speed`）。此选项需要备用 Gadget 提供 `max_speed`。从手机本地操作，重新启用会中断有线 ADB 和文件传输。
+
+```sh
+./keyboard stop
+USB_KEYBOARD_FULL_SPEED=1 ./keyboard start
+```
+
+打开新链接并点「启用键鼠」，用 `./keyboard status` 查看接口模式和实际协商速率。退出键鼠时会恢复备用 Gadget 原有的速率设置。下次启动省略 `USB_KEYBOARD_FULL_SPEED` 即取消限制。
+
+**本次实机验证通过的组合为单接口加全速**。若要同时启用这两个选项，停止旧服务后用以下命令启动，再打开新链接并点「启用键鼠」。请在电脑上验证连续滑动和按键是否正常。
+
+```sh
+USB_KEYBOARD_COMBINED=1 USB_KEYBOARD_FULL_SPEED=1 ./keyboard start
+```
+
 ## 项目内的 Codex Skill
 
 仓库自带 [usb-keyboard Skill](.agents/skills/usb-keyboard/SKILL.md)。在支持项目 Skill 的 Codex 会话中打开仓库，即可输入以下请求。
@@ -65,6 +94,7 @@ export USB_KEYBOARD_CONFIGFS='/实际挂载点'
 - 键盘、触控板和鼠标栏在同一页。竖屏时键盘在上，横屏时宽度足够就会左右并排。F1 至 F12、方向键、Esc、Del 和回车均可直接点按。开机时能否使用取决于主板的 USB 支持。
 - 按美式 QWERTY 键位发送。先点 Ctrl、Alt、Shift（⇧）或 Win（四格图标），再点目标键。可连续选多个修饰键。点「单发」单独发送选中的修饰键，例如 Win。每次点击后自动松键。中文输入请在电脑上启用拼音输入法。
 - 触控板支持单指移动、轻点左击、双指上下滚动。右侧上下按钮控制滚轮。点「拖动」按下左键，再点「松开」结束。拖动停止操作约 4 秒会自动释放。
+- 如果松键或松开鼠标时 USB 写入失败，服务会在键鼠模式下重试释放。重试只发送松开报告，不重复按键或位移。
 - 「退出键鼠」恢复原 USB 绑定，保留网页服务，之后可再次启用。只关闭网页不会停用键鼠。
 
 ## 发送整段文字
@@ -89,7 +119,7 @@ export USB_KEYBOARD_CONFIGFS='/实际挂载点'
 
 1. `index.html` 把触摸转换成键位、修饰键、鼠标相对位移、按钮和滚轮事件。键盘和鼠标共用同一页。
 2. `keyboard` 监听手机所有 IPv4 接口的 8765 端口，校验请求来源、连接码和输入参数。
-3. `gadget.py` 通过 Linux ConfigFS 在空闲的备用 Gadget 中配置两个 HID 接口。它暂时解绑原 USB 配置，把备用 Gadget 绑定到选定的 USB 设备控制器。电脑随后识别到一把键盘和一个鼠标。
+3. `gadget.py` 通过 Linux ConfigFS 默认在空闲的备用 Gadget 中配置两个 HID 接口。它暂时解绑原 USB 配置，把备用 Gadget 绑定到选定的 USB 设备控制器。电脑随后识别到一把键盘和一个鼠标。
 4. 每次按键先写入 8 字节的键盘报告，再写入 8 个零表示松键。例如 Ctrl+C 对应十六进制的 `01 00 06 00 00 00 00 00`。鼠标报告为 4 字节，依次表示按钮、横向位移、纵向位移和滚轮。服务通过对应的 `/dev/hidg*` 设备发送这些报告。
 5. 退出键鼠时，服务释放设备并恢复原来的 USB 绑定。chroot 与 Android 共享同一个内核，因此不需要电脑端程序转发输入。
 
@@ -100,7 +130,7 @@ export USB_KEYBOARD_CONFIGFS='/实际挂载点'
 | 命令 | 用途 |
 | --- | --- |
 | `./keyboard url` | 只打印固定地址，不启动服务 |
-| `./keyboard status` | 查看服务、网络地址、当前快捷链接、USB 绑定和主机连接状态 |
+| `./keyboard status` | 查看服务、网络地址、当前快捷链接、USB 绑定和主机连接状态，启用后显示 HID 接口模式和可用的协商速率 |
 | `./keyboard start --enable` | 服务未运行时，启动并立即切换 USB 键鼠。请从手机本地终端执行 |
 | `./keyboard run` | 前台运行，Ctrl+C 退出并恢复 |
 | `./keyboard stop` | 关闭网页并恢复 USB。进程意外退出后也可执行 |

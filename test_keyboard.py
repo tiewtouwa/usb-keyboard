@@ -20,9 +20,11 @@ Handler = cli['Handler']
 
 class FakeDevices(Devices):
     def __init__(self):
+        self.combined = False
         self.files = [tempfile.TemporaryFile(), tempfile.TemporaryFile()]
         self.fds = [f.fileno() for f in self.files]
         self.drag_until = 0
+        self.release_due = {}
         self.enabled = True
 
     def status(self):
@@ -63,6 +65,91 @@ class KeyboardTest(unittest.TestCase):
             return response.status
         finally:
             conn.close()
+
+    def test_shared_reports(self):
+        d = self.devices
+        d.combined = True
+        d.fds = d.fds[:1]
+        d.key(4, 2)
+        d.mouse(1, -1, 2, -3)
+        d.mouse(0, 0, 0, 0)
+        self.assertEqual(d.data(0), bytes([1, 2, 0, 4]) + bytes(5) +
+                         bytes([1]) + bytes(8) + bytes([2, 1, 255, 2, 253, 2]) + bytes(4))
+
+    def test_shared_release_on_failure(self):
+        self.devices.combined = True
+        with patch('gadget.write_report', side_effect=[TimeoutError(), None]) as write:
+            with self.assertRaises(TimeoutError):
+                self.devices.key(4, 0)
+            self.assertEqual(write.call_args.args[1], bytes([1]) + bytes(8))
+
+    @patch('gadget.time.sleep')
+    def test_retry_only_failed_release(self, sleep):
+        d = self.devices
+        d.combined = True
+        d.fds = d.fds[:1]
+        for action, before_release in ((lambda: d.key(4, 1), 1),
+                                       (lambda: d.unicode_char(2, 65), 9)):
+            with patch('gadget.time.monotonic', return_value=10) as clock, \
+                 patch('gadget.write_report', side_effect=[None]*before_release + [TimeoutError(), None]) as write:
+                with self.assertRaises(TimeoutError):
+                    action()
+                d.tick()
+                self.assertEqual(write.call_count, before_release + 1)
+                clock.return_value += gadget.RELEASE_RETRY
+                d.tick()
+                self.assertEqual(write.call_args.args, (d.fds[0], bytes([1]) + bytes(8)))
+                self.assertEqual(write.call_count, before_release + 2)
+                self.assertFalse(d.release_due)
+
+    def test_retry_drag_release_after_disconnect(self):
+        d = self.devices
+        d.combined = True
+        d.fds = d.fds[:1]
+        with patch('gadget.time.monotonic', return_value=10) as clock:
+            d.mouse(1, 0, 0, 0)
+            clock.return_value += 4
+            with patch('gadget.write_report', side_effect=TimeoutError()):
+                d.tick()
+            self.assertFalse(d.status()['drag'])
+            d.enabled = False
+            clock.return_value += gadget.RELEASE_RETRY
+            d.tick()
+            d.enabled = True
+            clock.return_value += gadget.RELEASE_RETRY
+            d.tick()
+            self.assertFalse(d.release_due)
+            self.assertEqual(d.data(0), bytes([2, 1, 0, 0, 0, 2, 0, 0, 0, 0]))
+
+    def test_failed_release_before_next_drag(self):
+        d = self.devices
+        d.mouse(1, 0, 0, 0)
+        with patch('gadget.write_report', side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                d.mouse(0, 0, 0, 0)
+        d.mouse(1, 0, 0, 0)
+        self.assertFalse(d.release_due)
+        self.assertEqual(d.data(1), bytes([1]) + bytes(7) + bytes([1, 0, 0, 0]))
+
+    @patch('gadget.time.sleep')
+    def test_failed_modifier_release_before_click(self, sleep):
+        d = self.devices
+        d.combined = True
+        d.fds = d.fds[:1]
+        with patch('gadget.write_report', side_effect=[None, TimeoutError()]):
+            with self.assertRaises(TimeoutError):
+                d.key(4, 1)
+        self.assertEqual(self.post('/click', [1]), 200)
+        self.assertEqual(d.data(0), bytes([1]) + bytes(8) + bytes([2, 1, 0, 0, 0, 2, 0, 0, 0, 0]))
+        self.assertFalse(d.release_due)
+
+    @patch('gadget.time.sleep')
+    def test_key_preserves_active_drag(self, sleep):
+        d = self.devices
+        d.mouse(1, 0, 0, 0)
+        d.key(4, 0)
+        self.assertTrue(d.status()['drag'])
+        self.assertEqual(d.data(1), bytes([1, 0, 0, 0]))
 
     def test_network_address(self):
         self.assertEqual(cli['LISTEN'], '0.0.0.0')
@@ -236,6 +323,37 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
         self.assertFalse(gadget.STATE.exists())
 
+    def test_full_speed_requires_support_before_unbind(self):
+        old, _ = self.slot('main', bound='port.a')
+        spare, cfg = self.slot('spare')
+        self.assertNotIn('max_speed', gadget.settings(spare, cfg))
+        with patch.dict(os.environ, USB_KEYBOARD_FULL_SPEED='1'):
+            with self.assertRaisesRegex(RuntimeError, 'max_speed'):
+                Devices().enable()
+        self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
+        self.assertFalse(gadget.STATE.exists())
+
+    def test_full_speed_restore(self):
+        old, _ = self.slot('main', bound='port.a')
+        spare, cfg = self.slot('spare')
+        speed = spare / 'max_speed'
+        speed.write_text('super-speed-plus')
+        self.assertNotIn('max_speed', gadget.settings(spare, cfg))
+        (self.udcs / 'port.a/function').write_text('spare')
+        with patch.dict(os.environ, USB_KEYBOARD_FULL_SPEED='1'), \
+             patch.object(gadget, 'setup', return_value=[(1, 2), (1, 3)]), \
+             patch.object(gadget, 'open_device', side_effect=lambda dev: os.open(os.devnull, os.O_WRONLY)):
+            devices = Devices()
+            devices.enable()
+        try:
+            self.assertEqual(gadget.read(speed), 'full-speed')
+            self.assertEqual(gadget.read(spare / 'UDC'), 'port.a')
+        finally:
+            devices.disable()
+        self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
+        self.assertEqual(gadget.read(speed), 'super-speed-plus')
+        self.assertFalse(gadget.STATE.exists())
+
     def test_restore_conflict_preserves_record(self):
         old, _ = self.slot('main')
         self.slot('backup')
@@ -248,6 +366,27 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(gadget.read(busy / 'UDC'), 'port.a')
         gadget.put(busy / 'UDC', '')
         gadget.restore()
+        self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
+        self.assertFalse(gadget.STATE.exists())
+
+    def test_shared_restore_after_open_failure(self):
+        old, _ = self.slot('main', bound='port.a')
+        spare, cfg = self.slot('backup')
+        (spare / 'max_speed').write_text('high-speed')
+        def setup_shared(g, c, combined):
+            self.assertTrue(combined)
+            self.assertEqual(gadget.read(g / 'max_speed'), 'full-speed')
+            fn = g / 'functions/hid.combined'
+            fn.mkdir()
+            (c / fn.name).symlink_to(fn)
+            return [(1, 2)]
+        with patch.dict(os.environ, USB_KEYBOARD_COMBINED='1', USB_KEYBOARD_FULL_SPEED='1'), \
+             patch.object(gadget, 'setup', setup_shared), \
+             patch.object(gadget, 'open_device', side_effect=OSError('missing')):
+            with self.assertRaisesRegex(OSError, 'missing'):
+                Devices().enable()
+        self.assertEqual(gadget.spare_config(spare), cfg)
+        self.assertEqual(gadget.read(spare / 'max_speed'), 'high-speed')
         self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
         self.assertFalse(gadget.STATE.exists())
 

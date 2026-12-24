@@ -224,7 +224,7 @@ let ready=false, on=false, pending=false, mods=0, drag=false, timer, busy=false;
 if(location.hash){sessionStorage.setItem('usb-pin',pin);history.replaceState(null,'','/')}
 function message(t){$('toast').hidden=false;$('toast').textContent=t;clearTimeout(timer);timer=setTimeout(()=>$('toast').hidden=true,2600)}
 function login(){ready=false;$('notice').hidden=$('composer').hidden=$('edit').hidden=true;$('app').hidden=$('power').hidden=true;$('login').hidden=false;$('state').textContent='等待连接';$('state').className=''}
-function show(s){
+function show(s,syncDrag=true){
   on=s.on;ready=s.ready;pending=s.pending;
   $('login').hidden=true;$('edit').hidden=$('power').hidden=false;
   supportsText=!!s.version;switchPanel();
@@ -232,8 +232,8 @@ function show(s){
   $('state').className=ready?'live':'';
   $('power').className=pending?'out':'go';$('power').textContent=pending?'退出键鼠':'启用键鼠';
   $('notice').hidden=on;
-  if(!ready){mods=0;paintMods()}
-  setDrag(s.drag&&ready);
+  if(!ready){discardMotion();mods=0;paintMods()}
+  if(!ready||syncDrag)setDrag(s.drag&&ready);
 }
 async function api(path,args=[]){
   const res=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Pin':pin},body:JSON.stringify(args),cache:'no-store'});
@@ -245,14 +245,38 @@ async function api(path,args=[]){
 async function refresh(){
   if(!pin)return login();
   if(busy)return;
-  try{let s=await api('state');if(!busy){show(s);sessionStorage.setItem('usb-pin',pin)}}
+  // Only adopt drag state from a poll that never overlapped a mouse request.
+  const idleQueue=mousePending?null:queue;
+  try{let s=await api('state');if(!busy){show(s,idleQueue===queue);sessionStorage.setItem('usb-pin',pin)}}
   catch(e){ready=false;if(!pin||!$('login').hidden){login();message(e.message)}else{$('state').className='';$('state').textContent='正在重新连接'}}
 }
 $('login').onsubmit=e=>{e.preventDefault();pin=$('pin').value.trim();refresh()};
-let queue=Promise.resolve();
-function send(path,args){
+let queue=Promise.resolve(), queuedMotion=null, motionEpoch=0, mousePending=0;
+function discardMotion(){
+  motionEpoch++;queuedMotion=null;
+  cancelAnimationFrame(frame);frame=0;dx=dy=scroll=0;
+}
+function send(path,args,motion=false){
   if(!ready||busy){message(on?'请等待电脑识别':'请先启用键鼠');return}
-  queue=queue.then(()=>api(path,args)).catch(e=>{message(e.message);refresh()});
+  // Merge only adjacent, unsent touchpad deltas. Button changes stay ordered.
+  if(motion&&queuedMotion&&queuedMotion[0]===args[0]){
+    for(let i=1;i<4;i++)queuedMotion[i]+=args[i];
+    return
+  }
+  queuedMotion=motion?args:null;
+  const epoch=motionEpoch;
+  const mouse=path==='mouse'||path==='click';
+  if(mouse)mousePending++;
+  queue=queue.then(()=>{
+    if(motion){
+      if(queuedMotion===args)queuedMotion=null;
+      if(epoch!==motionEpoch||!ready)return;
+      for(let i=1;i<4;i++)args[i]=clamp(args[i]);
+      if(!args[1]&&!args[2]&&!args[3])return;
+    }
+    return api(path,args)
+  }).finally(()=>{if(mouse)mousePending--})
+    .catch(e=>{discardMotion();message(e.message);refresh()});
 }
 $('power').onclick=async()=>{
   if(busy)return;
@@ -523,7 +547,7 @@ function flush(){
   cancelAnimationFrame(frame);frame=0;
   let x=clamp(dx),y=clamp(dy),w=clamp(Math.trunc(scroll/22));
   dx-=x;dy-=y;scroll-=22*w;
-  if((x||y||w)&&ready)send('mouse',[+drag,x,y,w]);
+  if((x||y||w)&&ready)send('mouse',[+drag,x,y,w],true);
   if(Math.abs(dx)>1||Math.abs(dy)>1||Math.abs(scroll)>=22)frame=requestAnimationFrame(flush)
 }
 pad.oncontextmenu=e=>e.preventDefault();
@@ -550,7 +574,7 @@ pad.onpointercancel=pad.onpointerup=e=>{
     tapped=false;scroll=0
   }
 };
-document.addEventListener('visibilitychange',()=>{if(document.hidden){if(typing)stopText();release();mods=0;paintMods()}else refresh()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(typing)stopText();discardMotion();release();mods=0;paintMods()}else refresh()});
 refresh();setInterval(()=>{if(!document.hidden)refresh()},1600)
 </script>
 </html>

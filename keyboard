@@ -16,7 +16,7 @@ import time
 
 from gadget import RUN, STATE, Devices, check, probe, restore
 
-VERSION = '0.0.2'
+VERSION = '0.0.3'
 LISTEN = '0.0.0.0'
 HOST = '127.0.0.1'
 PORT = 8765
@@ -215,6 +215,10 @@ def main():
                 saved = {}
             if saved and s['mode'] == saved.get('gadget', 'g2'):
                 print('键鼠已启用' if not idle else '键鼠待恢复，请运行 ./keyboard stop')
+                print('HID:', '单接口' if saved.get('combined') else '双接口')
+                speed = devices.udc / 'current_speed'
+                if speed.is_file():
+                    print('USB 协商速率:', speed.read_text().strip())
             if args.action == 'check' and not idle:
                 sys.exit('检查前请先停止服务')
         elif args.action == 'check':
