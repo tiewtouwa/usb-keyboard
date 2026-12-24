@@ -1,4 +1,4 @@
 interface:
   display_name: "手机 USB 键鼠"
-  short_description: "探测 Android 手机的 USB 配置，启动和恢复本机键鼠服务"
+  short_description: "探测 Android 手机的 USB 配置，启动支持网络访问的键鼠服务并恢复 USB"
   default_prompt: "用 $usb-keyboard 检查这台手机能否模拟 USB 键盘和鼠标，并给出匹配的启动方式。"

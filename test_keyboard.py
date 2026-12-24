@@ -7,7 +7,7 @@ import runpy
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gadget
 
@@ -46,7 +46,7 @@ class KeyboardTest(unittest.TestCase):
             self.addCleanup(f.close)
         web = self.web = HTTPServer(('127.0.0.1', 0), Handler)
         web.address = '127.0.0.1:' + str(web.server_port)
-        web.pin, web.retry_at, web.devices = '000000', 0, self.devices
+        web.pin, web.retry_at, web.devices = '000000', {}, self.devices
         worker = threading.Thread(target=web.serve_forever, args=(.01,), daemon=True)
         worker.start()
         self.addCleanup(web.server_close)
@@ -63,6 +63,65 @@ class KeyboardTest(unittest.TestCase):
             return response.status
         finally:
             conn.close()
+
+    def test_network_address(self):
+        self.assertEqual(cli['LISTEN'], '0.0.0.0')
+        handler = Handler.__new__(Handler)
+        handler.connection = Mock()
+        handler.connection.getsockname.return_value = ('192.168.1.25', 8765)
+        handler.client_address = ('10.1.2.3', 45678)
+        handler.server = self.web
+        handler.respond = Mock()
+        handler.path = '/'
+        handler.headers = http.client.HTTPMessage()
+        handler.headers['Host'] = '192.168.1.25:8765'
+        handler.do_GET()
+        self.assertEqual(handler.respond.call_args.kwargs['mime'], 'text/html')
+        handler.path = '/state'
+        handler.headers['Origin'] = 'http://192.168.1.25:8765'
+        handler.headers['Content-Type'] = 'application/json'
+        handler.headers['Content-Length'] = '2'
+        handler.headers['X-Pin'] = self.web.pin
+        handler.rfile = Mock()
+        handler.rfile.read.return_value = b'[]'
+        self.assertEqual(self.post('/state', [], pin='111111'), 401)
+        self.assertEqual(self.post('/state', []), 429)
+        handler.do_POST()
+        handler.respond.assert_called_with(dict(self.devices.status(), version=cli['VERSION']))
+        handler.headers.replace_header('Host', 'example.com:8765')
+        handler.do_POST()
+        handler.respond.assert_called_with({}, 403)
+
+    @patch('gadget.time.sleep')
+    def test_unicode_linux(self, sleep):
+        self.assertEqual(self.post('/unicode', [0, ord('你')]), 200)
+        data = self.devices.data(0)
+        self.assertEqual(data[::16], bytes([3, 0, 0, 0, 0, 0]))
+        self.assertEqual(data[2::16], bytes([24, 33, 9, 35, 39, 44]))
+        for i in range(8, len(data), 16):
+            self.assertEqual(data[i:i+8], bytes(8))
+
+    @patch('gadget.time.sleep')
+    def test_unicode_alt(self, sleep):
+        for mode, keys in [(1, [87, 92, 9, 94, 98]), (2, [33, 9, 35, 39])]:
+            self.devices.files[0].seek(0)
+            self.devices.files[0].truncate()
+            self.assertEqual(self.post('/unicode', [mode, ord('你')]), 200)
+            data = self.devices.data(0)
+            self.assertEqual(data[::8], bytes([4]*(1+2*len(keys))+[0]))
+            self.assertEqual(data[10::16][:-1], bytes(keys))
+            self.assertEqual(data[-8:], bytes(8))
+
+    def test_unicode_reject(self):
+        for args in ([3, 65], [1, 0x10000], [2, 0x1f600], [0, 0xd800],
+                     [0, 0x110000], [0, 13], [0, True]):
+            self.assertEqual(self.post('/unicode', args), 409)
+        self.assertFalse(self.devices.data(0))
+
+    def test_unicode_release_on_error(self):
+        with patch('gadget.write_report', side_effect=[None, OSError(), None]) as write:
+            self.assertEqual(self.post('/unicode', [1, 65]), 409)
+            self.assertEqual(write.call_args.args[1], bytes(8))
 
     def test_shortcut_then_release(self):
         self.assertEqual(self.post('/key', [6, 1]), 200)
@@ -174,6 +233,21 @@ class DiscoveryTest(unittest.TestCase):
         self.slot('spare')
         with self.assertRaisesRegex(RuntimeError, '虚拟 U 盘'):
             Devices().enable()
+        self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
+        self.assertFalse(gadget.STATE.exists())
+
+    def test_restore_conflict_preserves_record(self):
+        old, _ = self.slot('main')
+        self.slot('backup')
+        busy, _ = self.slot('busy', bound='port.a')
+        gadget.STATE.write_text(json.dumps(dict(boot='test-boot', udc='port.a',
+            old='main', gadget='backup', config='c.1', original={})))
+        with self.assertRaisesRegex(RuntimeError, '绑定冲突'):
+            gadget.restore()
+        self.assertTrue(gadget.STATE.exists())
+        self.assertEqual(gadget.read(busy / 'UDC'), 'port.a')
+        gadget.put(busy / 'UDC', '')
+        gadget.restore()
         self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
         self.assertFalse(gadget.STATE.exists())
 

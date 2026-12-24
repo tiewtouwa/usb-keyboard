@@ -145,6 +145,17 @@ button.go:active,button.on:active{background:#b4ffeb}
   .mousebar svg{display:none}
   #pad svg{display:none}
 }
+#edit{margin-left:auto;margin-right:6px;min-height:34px;padding:0 10px;font-size:13px}
+#composer{display:flex;flex-direction:column;gap:12px;padding:12px;border:1px solid #33414a;border-radius:14px;background:#192228}
+#composer label,.actions{display:flex;align-items:center;gap:10px}
+#composer small{color:var(--muted);line-height:1.5}
+#composer select,#draft{background:#101519;color:inherit;font:inherit;font-size:16px;padding:9px;border:1px solid #445460;border-radius:8px}
+#composer select{flex:1;min-width:0}
+#draft{resize:vertical;min-height:90px;line-height:1.5;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default}
+#draft:focus,#composer select:focus{outline:1px solid var(--mint)}
+.actions button{min-height:42px;padding:0 14px;flex:none}
+#progress{margin-right:auto;color:var(--mint);font-size:13px;overflow-wrap:anywhere}
+@media(max-width:360px){h1 svg{display:none}#power,#edit{padding:0 7px}.actions button{padding:0 9px}}
 </style>
 <main>
 <header>
@@ -152,6 +163,7 @@ button.go:active,button.on:active{background:#b4ffeb}
     <h1><svg viewBox="0 0 24 24"><path d="M12 20V3m-3 3 3-3 3 3M12 17l-6-5V9m6 5 6-5V7"/><circle cx="6" cy="8" r="1.4"/><rect x="16.5" y="4" width="3" height="3"/><circle cx="12" cy="20" r="1.6"/></svg>USB 键鼠</h1>
     <small role="status" id="state">连接中</small>
   </div>
+  <button hidden id="edit">文字</button>
   <button hidden id="power" class="go">启用键鼠</button>
 </header>
 <form id="login" hidden>
@@ -160,6 +172,26 @@ button.go:active,button.on:active{background:#b4ffeb}
   <button class="go">连接</button>
 </form>
 <div id="notice" hidden>启用后会暂时断开 USB 调试，退出键鼠可恢复。</div>
+<section id="composer" hidden aria-label="发送文字">
+  <label>电脑系统
+    <select id="system">
+      <option value="0">Linux</option>
+      <option value="1">Windows</option>
+      <option value="2">macOS</option>
+    </select>
+  </label>
+  <label>输入方式
+    <select id="method"></select>
+  </label>
+  <small id="tip"></small>
+  <textarea id="draft" aria-label="要发送的文字" placeholder="在这里打字、粘贴，或用微信输入法语音输入…" rows="4" autocomplete="off"></textarea>
+  <small>先点电脑上的输入框，试发一句短文本。换行和制表符会转为空格。</small>
+  <div class="actions">
+    <span id="progress" role="status"></span>
+    <button id="clear">清空</button>
+    <button id="typeText" class="go">发送文字</button>
+  </div>
+</section>
 <div id="app" hidden>
   <section id="keyboard" aria-label="键盘"></section>
   <section id="mouse" aria-label="鼠标">
@@ -191,10 +223,11 @@ let pin=location.hash.slice(1)||sessionStorage.getItem('usb-pin')||'';
 let ready=false, on=false, pending=false, mods=0, drag=false, timer, busy=false;
 if(location.hash){sessionStorage.setItem('usb-pin',pin);history.replaceState(null,'','/')}
 function message(t){$('toast').hidden=false;$('toast').textContent=t;clearTimeout(timer);timer=setTimeout(()=>$('toast').hidden=true,2600)}
-function login(){ready=false;$('notice').hidden=true;$('app').hidden=$('power').hidden=true;$('login').hidden=false;$('state').textContent='等待连接';$('state').className=''}
+function login(){ready=false;$('notice').hidden=$('composer').hidden=$('edit').hidden=true;$('app').hidden=$('power').hidden=true;$('login').hidden=false;$('state').textContent='等待连接';$('state').className=''}
 function show(s){
   on=s.on;ready=s.ready;pending=s.pending;
-  $('login').hidden=true;$('app').hidden=$('power').hidden=false;
+  $('login').hidden=true;$('edit').hidden=$('power').hidden=false;
+  supportsText=!!s.version;switchPanel();
   $('state').textContent=ready?'已连接':on?'等待电脑识别':pending?'USB 配置已变更':'键鼠未启用';
   $('state').className=ready?'live':'';
   $('power').className=pending?'out':'go';$('power').textContent=pending?'退出键鼠':'启用键鼠';
@@ -213,7 +246,7 @@ async function refresh(){
   if(!pin)return login();
   if(busy)return;
   try{let s=await api('state');if(!busy){show(s);sessionStorage.setItem('usb-pin',pin)}}
-  catch(e){ready=false;if(!pin||$('app').hidden){login();message(e.message)}else{$('state').className='';$('state').textContent='正在重新连接'}}
+  catch(e){ready=false;if(!pin||!$('login').hidden){login();message(e.message)}else{$('state').className='';$('state').textContent='正在重新连接'}}
 }
 $('login').onsubmit=e=>{e.preventDefault();pin=$('pin').value.trim();refresh()};
 let queue=Promise.resolve();
@@ -226,6 +259,109 @@ $('power').onclick=async()=>{
   busy=true;$('power').disabled=true;
   try{await queue;show(await api(pending?'disable':'enable'))}catch(e){message(e.message)}
   finally{busy=false;$('power').disabled=false;refresh()}
+};
+const draft=$('draft'), system=$('system'), typeText=$('typeText');
+let editing=false, typing=false, cancelled=false, supportsText=false;
+function switchPanel(){
+  $('app').hidden=editing;
+  $('composer').hidden=!editing;
+  $('edit').textContent=editing?'键盘':'文字';
+}
+$('edit').onclick=()=>{
+  if(busy)return;
+  release();mods=0;paintMods();
+  editing=!editing;switchPanel();
+  if(editing)draft.focus();
+};
+const method=$('method');
+const tips={
+  linux:'目标应用需支持 Ctrl + Shift + U 输入 Unicode，例如 GNOME 文本编辑器。',
+  vuc:'电脑切到微软拼音「中」和全拼，关闭大写锁定。若出现 vuc 或拼音候选词，请到微软拼音设置 → 高级，开启 V 模式。',
+  alt:'需启用 EnableHexNumpad，重新登录并打开 Num Lock。若触发菜单，请改用微软拼音。',
+  mac:'请先添加并切换到「Unicode 十六进制输入法」再发送。',
+  direct:'电脑切到美式英文键盘，关闭大写锁定。逐键发送英文、数字和半角标点，弯引号会转为直引号。'
+};
+function methodKey(){
+  return system.value==='1'?'usb-win-method':'usb-method-'+system.value;
+}
+function updateMethods(){
+  const options=[
+    [['linux','Unicode']],
+    [['vuc','微软拼音（免 Alt）'],['alt','Alt + 小键盘']],
+    [['mac','Unicode Hex Input']]
+  ][system.value];
+  options.push(['direct','英文直打']);
+  method.replaceChildren(...options.map(([id,title])=>new Option(title,id)));
+  const saved=sessionStorage.getItem(methodKey());
+  if(options.some(([id])=>id===saved))method.value=saved;
+  $('tip').textContent=tips[method.value];
+}
+system.value=sessionStorage.getItem('usb-system')||'0';
+updateMethods();
+system.onchange=()=>{sessionStorage.setItem('usb-system',system.value);updateMethods()};
+method.onchange=()=>{sessionStorage.setItem(methodKey(),method.value);$('tip').textContent=tips[method.value]};
+draft.oninput=()=>{
+  $('progress').textContent=Array.from(draft.value).length+' 字';
+  $('clear').disabled=typeText.disabled=!draft.value;
+};
+$('clear').onclick=()=>{draft.value='';draft.oninput();draft.focus()};
+draft.oninput();
+function stopText(){
+  cancelled=true;
+  typeText.disabled=true;
+  typeText.textContent='停止中';
+}
+async function typeWithPinyin(point){
+  // Microsoft Pinyin V mode accepts a Unicode code point, e.g. vuc4f60.
+  // Commit the candidate with Space. A literal space needs only that key.
+  if(point!==32){
+    const sequence='VUC'+point.toString(16).toUpperCase().padStart(4,'0');
+    for(const name of sequence)await api('key',[usages[name],0]);
+  }
+  await api('key',[usages.Space,0]);
+}
+typeText.onclick=async()=>{
+  if(typing)return stopText();
+  if(busy||!draft.value)return;
+  if(!supportsText)return message('请重启服务以启用文字发送');
+  if(!ready)return message(on?'等待电脑识别':'请先启用键鼠');
+  const mode=Number(system.value);
+  const selected=method.value;
+  let text=draft.value.replace(/[\n\r\t]/g,' ');
+  if(selected==='direct'){
+    text=text.replace(/[‘’]/g,"'").replace(/[“”]/g,'"');
+    for(const c of text){
+      if(!directKeys.has(c))return message('英文直打不支持「'+c+'」，整段未发送');
+    }
+  }
+  const points=Array.from(text,c=>c.codePointAt(0));
+  for(const p of points){
+    if(p<32||(p>=127&&p<=159)||(p>=0xd800&&p<=0xdfff)||(mode!==0&&p>65535))
+      return message('当前模式不支持 U+'+p.toString(16).toUpperCase()+'，未发送');
+  }
+  typing=busy=true;cancelled=false;
+  $('power').disabled=$('edit').disabled=$('clear').disabled=system.disabled=method.disabled=draft.readOnly=true;
+  typeText.textContent='停止';
+  let sent=0;
+  const progress=label=>$('progress').textContent=label+' '+sent+'/'+points.length;
+  progress('发送中');
+  try{
+    await queue;
+    for(const p of points){
+      if(cancelled||document.hidden)break;
+      if(selected==='direct')await api('key',directKeys.get(String.fromCodePoint(p)));
+      else if(selected==='vuc')await typeWithPinyin(p);
+      else await api('unicode',[mode,p]);
+      sent++;progress('发送中');
+    }
+    progress(sent===points.length?'已发送':'已停止');
+  }catch(e){progress('中断');message(e.message)}
+  finally{
+    typing=busy=false;
+    $('power').disabled=$('edit').disabled=$('clear').disabled=system.disabled=method.disabled=draft.readOnly=typeText.disabled=false;
+    typeText.textContent='发送文字';
+    refresh();
+  }
 };
 // Use the same USB usages in both layouts. Only the key positions change.
 const icons = {
@@ -253,6 +389,16 @@ const symbols=['-','=','[',']','\\',';',"'",
 const marks=['_','+','{','}','|',':','"','~','<','>','?'];
 digits.forEach((c,i)=>{usages[c]=30+i;shifted[c]='!@#$%^&*()'[i]});
 symbols.forEach((c,i)=>{usages[c]=45+i+(i>=5?1:0);shifted[c]=marks[i]});
+// Reuse the US keyboard layout. Each printable character is one key and release.
+const directKeys=new Map([[' ',[usages.Space,0]]]);
+for(const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'){
+  directKeys.set(c.toLowerCase(),[usages[c],0]);
+  directKeys.set(c,[usages[c],bits.Shift]);
+}
+for(const [base,mark] of Object.entries(shifted)){
+  directKeys.set(base,[usages[base],0]);
+  directKeys.set(mark,[usages[base],bits.Shift]);
+}
 const functions=Array.from({length:12},(_,i)=>'F'+(i+1));
 functions.forEach((name,i)=>usages[name]=58+i);
 
@@ -404,7 +550,7 @@ pad.onpointercancel=pad.onpointerup=e=>{
     tapped=false;scroll=0
   }
 };
-document.addEventListener('visibilitychange',()=>{if(document.hidden){release();mods=0;paintMods()}else refresh()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(typing)stopText();release();mods=0;paintMods()}else refresh()});
 refresh();setInterval(()=>{if(!document.hidden)refresh()},1600)
 </script>
 </html>

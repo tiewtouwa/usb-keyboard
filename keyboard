@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""Local phone UI for the USB keyboard + mouse."""
+"""Web UI for the USB keyboard + mouse."""
 import argparse
 import errno
 import fcntl
@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import time
 
 from gadget import RUN, STATE, Devices, check, probe, restore
 
-# Keep bookmarks valid across restarts. Never fall back to a random or LAN port.
+VERSION = '0.0.2'
+LISTEN = '0.0.0.0'
 HOST = '127.0.0.1'
 PORT = 8765
 URL = f'http://{HOST}:{PORT}/'
@@ -45,22 +47,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    @property
+    def address(self):
+        # Match the destination of this connection, regardless of the client's IP.
+        host, port = self.connection.getsockname()
+        return f'{host}:{port}'
+
     def do_GET(self):
-        if self.path != '/' or self.headers.get('Host') != self.server.address:
+        if self.path != '/' or self.headers.get('Host') != self.address:
             return self.respond({}, 404)
         self.respond(HTML.read_bytes(), mime='text/html')
 
     def do_POST(self):
         server = self.server
-        if (self.headers.get('Host') != server.address or
-                self.headers.get('Origin') != 'http://' + server.address or
+        if (self.headers.get('Host') != self.address or
+                self.headers.get('Origin') != 'http://' + self.address or
                 self.headers.get_content_type() != 'application/json'):
             return self.respond({}, 403)
         now = time.monotonic()
-        if now < server.retry_at:
+        client = self.client_address[0]
+        if now < server.retry_at.get(client, 0):
             return self.respond({'error': '请稍后重试'}, 429)
         if not secrets.compare_digest(self.headers.get('X-Pin', '').encode(), server.pin.encode()):
-            server.retry_at = now + 1
+            server.retry_at = {ip: expiry for ip, expiry in server.retry_at.items() if expiry > now}
+            server.retry_at[client] = now + 1
             return self.respond({'error': '请输入本次启动的六位连接码'}, 401)
         d = server.devices
         try:
@@ -72,6 +82,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('参数错误')
             if self.path == '/key' and len(args) == 2:
                 d.key(*args)
+            elif self.path == '/unicode' and len(args) == 2:
+                d.unicode_char(*args)
             elif self.path == '/mouse' and len(args) == 4:
                 d.mouse(*args)
             elif self.path == '/click' and args in ([1], [2], [4]):
@@ -87,25 +99,43 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path != '/state':
                 return self.respond({}, 404)
             result = d.status()
+            result['version'] = VERSION
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
             return self.respond({'error': str(e)}, 409)
         self.respond(result)
+
+
+def show_urls():
+    print('本机地址', URL, flush=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            interfaces = socket.if_nameindex()
+        except OSError:
+            return
+        for _, name in interfaces:
+            try:
+                # Linux SIOCGIFADDR returns the IPv4 address at offset 20.
+                info = fcntl.ioctl(sock, 0x8915, name.encode().ljust(40, b'\0'))
+            except OSError:
+                continue
+            ip = socket.inet_ntoa(info[20:24])
+            if not ip.startswith('127.'):
+                print(f'{name} 地址 http://{ip}:{PORT}/', flush=True)
 
 
 def serve(enable):
     devices = Devices()
     STOP.unlink(missing_ok=True)
     try:
-        listener = HTTPServer((HOST, PORT), Handler)
+        listener = HTTPServer((LISTEN, PORT), Handler)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            sys.exit(f'固定端口 {HOST}:{PORT} 已被其他进程占用，请先释放该端口')
+            sys.exit(f'固定端口 {LISTEN}:{PORT} 已被其他进程占用，请先释放该端口')
         raise
     with listener as server:
-        server.address = f'{HOST}:{PORT}'
         server.timeout = .25
         server.devices = devices
-        server.retry_at = 0
+        server.retry_at = {}
         server.pin = os.environ.pop('USB_KEYBOARD_PIN', '') or f'{secrets.randbelow(1000000):06d}'
         if len(server.pin) != 6 or not server.pin.isdecimal():
             raise ValueError('连接码需为六位数字')
@@ -117,7 +147,7 @@ def serve(enable):
                 devices.enable()
             SELECTED.write_text(devices.udc.name)
             LINK.write_text(URL + '#' + server.pin)
-            print('浏览器收藏地址', URL, flush=True)
+            show_urls()
             if sys.stdout.isatty():
                 print('本次快捷链接', LINK.read_text())
             while not STOP.exists():
@@ -140,6 +170,7 @@ def try_lock(lock):
 
 def main():
     parser = argparse.ArgumentParser(description='在 Android chroot 中运行 USB 键盘和鼠标')
+    parser.add_argument('--version', action='version', version='%(prog)s ' + VERSION)
     parser.add_argument('action', choices=['start','run','status','url','probe','check','stop'], default='start', nargs='?')
     parser.add_argument('--enable', action='store_true', help='启动时立即切到 USB 键鼠，会断开 USB 调试')
     args = parser.parse_args()
@@ -172,7 +203,7 @@ def main():
         elif args.action == 'status' or not idle:
             print('服务已停止' if idle else '服务运行中')
             if not idle and LINK.exists():
-                print('固定地址', URL)
+                show_urls()
                 print('本次快捷链接', LINK.read_text())
             selected = SELECTED.read_text().strip() if not idle and SELECTED.exists() else None
             devices = Devices(selected)
@@ -204,7 +235,7 @@ def main():
                 if proc.poll() is not None:
                     sys.exit(log.read_text() or '启动失败')
                 if LINK.exists() and LINK.read_text().startswith(URL + '#'):
-                    print('固定地址', URL)
+                    show_urls()
                     print('本次快捷链接', LINK.read_text())
                     return
                 time.sleep(.05)

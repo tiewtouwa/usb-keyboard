@@ -263,6 +263,10 @@ def restore():
                             if attempt == 7:
                                 raise
                             time.sleep(.15)
+            if data['old'] and active(root, udc) != root / data['old']:
+                raise RuntimeError(f"未能恢复 {data['old']} 到 {udc.name}，请检查 USB 绑定冲突")
+            if gadget.exists() and read(gadget / 'UDC'):
+                raise RuntimeError(f"备用配置 {gadget.name} 正在使用，已保留恢复记录")
             cleanup(gadget, cfg)
             for path, value in data['original'].items():
                 if read(gadget / path) != value:
@@ -345,6 +349,37 @@ class Devices:
         try:
             write_report(self.fds[0], bytes([modifiers, 0, code, 0, 0, 0, 0, 0]))
             time.sleep(.024)
+        finally:
+            write_report(self.fds[0], bytes(8))
+
+    def unicode_char(self, system, point):
+        # One request per character keeps held modifiers local to this operation.
+        if system not in (0, 1, 2) or not 32 <= point <= (0x10ffff if system == 0 else 0xffff):
+            raise ValueError('系统或 Unicode 码位不受支持')
+        if 0x7f <= point <= 0x9f or 0xd800 <= point <= 0xdfff:
+            raise ValueError('不支持控制字符或代理码位')
+        digits = '0123456789abcdef'
+        codes = [39, *range(30, 39), *range(4, 10)]
+        if system == 1:  # Windows Alt+Hex uses keypad plus and keypad digits.
+            codes[:10] = [98, *range(89, 98)]
+        keys = [codes[digits.index(c)] for c in f'{point:04x}']
+        if system == 0:  # Linux Ctrl+Shift+U, hex, Space.
+            self.key(24, 3)
+            for code in keys:
+                self.key(code, 0)
+            self.key(44, 0)
+            return
+        if system == 1:
+            keys.insert(0, 87)
+        self.require_host()
+        alt = bytes([4]) + bytes(7)  # Left Alt / Option
+        try:
+            write_report(self.fds[0], alt)
+            for code in keys:
+                time.sleep(.012)
+                write_report(self.fds[0], bytes([4, 0, code]) + bytes(5))
+                time.sleep(.024)
+                write_report(self.fds[0], alt)
         finally:
             write_report(self.fds[0], bytes(8))
 
