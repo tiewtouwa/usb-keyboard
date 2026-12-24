@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101519">
+<title>USB 键鼠</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+:root{
+  color-scheme:dark;
+  --mint:#7be4cd;
+  --muted:#acbbc5;
+  --gap:clamp(3px,1vw,6px);
+  --side:clamp(6px,2vw,16px);
+  --rowgap:clamp(4px,.73dvh,8px);
+}
+[hidden]{display:none!important}
+body{
+  background:#101519;color:#f4f7fa;margin:0;overscroll-behavior:none;
+  font:15px/1.35 system-ui,"Noto Sans CJK SC",sans-serif;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
+}
+main{
+  max-width:860px;margin:auto;height:100vh;height:100dvh;min-height:410px;
+  display:flex;flex-direction:column;gap:clamp(9px,1.6dvh,18px);
+  padding:max(9px,env(safe-area-inset-top)) max(var(--side),env(safe-area-inset-right))
+          max(12px,env(safe-area-inset-bottom)) max(var(--side),env(safe-area-inset-left));
+}
+header,.brand,#state,h1,button{display:flex;align-items:center}
+header{justify-content:space-between;padding:0 3px;min-height:36px}
+.brand{gap:13px}
+h1{margin:0;font-size:17px;letter-spacing:.3px;gap:7px}
+svg{display:block;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;width:20px;height:20px;flex:none}
+h1 svg{width:24px;height:24px;color:var(--mint)}
+#state{font-size:12px;gap:6px;color:#f3c997}
+#state:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+#state.live{color:var(--mint)}
+button,input{font:inherit;padding:0;border:0;color:inherit;min-width:0;min-height:0;border-radius:8px}
+button{
+  background:#313c47;box-shadow:inset 0 1px #ffffff14,0 2px #070c10;
+  justify-content:center;touch-action:manipulation;font-weight:550;cursor:pointer;position:relative;
+  transition:background .09s,transform .07s;
+}
+button:disabled{color:#76838d;cursor:default}
+button:focus-visible{outline:2px solid var(--mint);outline-offset:1px}
+button.go,button.on{background:var(--mint);color:#102d28;box-shadow:0 2px #357263}
+button:active:not(:disabled){background:#526778;box-shadow:none;transform:translateY(2px)}
+button.go:active,button.on:active{background:#b4ffeb}
+#power{font-size:13px;min-height:36px;padding:0 13px;border-radius:18px}
+#power.out{background:#1a2127;border:1px solid #323e46;color:#c9d5dd;box-shadow:none}
+#notice{font-size:12px;text-align:center;color:#ffd29a}
+#app{display:grid;grid-template-rows:minmax(0,1.72fr) minmax(0,1fr);gap:clamp(12px,2dvh,20px);flex:1;min-height:0}
+#keyboard{display:grid;gap:var(--rowgap);grid-template-rows:.79fr repeat(5,minmax(0,1fr)) 1.83fr;min-width:0;min-height:0}
+.row,.subkeys{display:flex;gap:var(--gap);min-width:0;min-height:0}
+.row button{flex:var(--weight,1) 1 0px;font-size:clamp(16px,4.5vw,21px);line-height:1;font-family:Arial,system-ui,sans-serif}
+.row .special,.function button,.navkeys button,.mods button,.aux button{background:#232d36;color:#dce6ed;font:550 clamp(12px,3.35vw,15px)/1 system-ui,sans-serif}
+.row .special svg{width:clamp(16px,4.9vw,22px)}
+.function{gap:max(2px,calc(var(--gap) - 1px));margin-bottom:2px}
+.row.function button{font:550 clamp(9px,2.7vw,14px)/1 Arial,system-ui,sans-serif;border-radius:6px}
+.row.function .esc{font-weight:650}
+.function .esc{background:#46312e;color:#ffbda8;--weight:1.32}
+.function button:nth-child(4n+2){margin-left:calc(.6 * var(--gap))}
+.row .enter,.row button.on{background:var(--mint);color:#102d28;box-shadow:0 2px #357263}
+.row .enter svg{width:22px;height:22px;stroke-width:2}
+.row button.on:active,.row .enter:active{background:#b4ffeb}
+.row .space{background:#313c47}
+.space:after{content:"";border:solid #99aab8;border-width:0 1.6px 1.6px;width:32%;height:4px;border-radius:0 0 2px 2px}
+.row .symbol{font-size:clamp(17px,4.8vw,21px)}
+.row .number{font-size:clamp(15px,4.2vw,19px)}
+.row .legend{position:absolute;right:12%;top:8%;font:500 10px/1 system-ui;color:#a8bac8}
+@media (max-width:350px){.subkeys{grid-template-columns:minmax(0,7.6fr) minmax(0,4fr)}}
+.row .shifted{color:var(--mint)}
+
+.row .single:disabled{color:#85939e}
+.row .single:not(:disabled),#drag.on{color:var(--mint);background:#1b3b38;box-shadow:inset 0 0 0 1px #4d9486,0 2px #080c10}
+.subkeys{display:grid;grid-template-columns:minmax(0,8fr) minmax(0,3.7fr);gap:calc(2 * var(--gap));margin-top:3px}
+.subkeys>div{display:grid;grid-template-rows:repeat(2,minmax(0,1fr));gap:var(--rowgap);min-width:0}
+.subkeys .navkeys button{font-size:clamp(11px,3.1vw,14px)}
+.subkeys .navkeys [data-name="Home"],.subkeys .navkeys [data-name="End"]{font:550 clamp(9px,2.58vw,14px)/1 Arial,system-ui,sans-serif}
+.row.function [data-name="F10"],.row.function [data-name="F11"],.row.function [data-name="F12"]{--weight:1.11}
+.subkeys .symbol{background:#29343e}
+.navkeys .arr{background:#33434c;color:#ecfbfc}
+.wideNav button:nth-last-child(-n+3){flex:0 0 9.3%}
+#mouse{min-height:0;min-width:0;display:grid;grid-template-rows:minmax(0,1fr) clamp(42px,7.3dvh,68px);gap:var(--rowgap)}
+.surface{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(42px,12vw,60px);background:#192228;border:1px solid #33414a;border-radius:15px;overflow:hidden}
+#pad{
+  position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  background:radial-gradient(#34414a 1px,transparent 1px) center/16px 16px;
+  touch-action:none;overflow:hidden;color:#9db0bc;font-size:13px;gap:10px;
+}
+#pad>*{pointer-events:none}
+#pad svg{width:26px;height:26px;stroke-width:1.5;color:#80cfc2}
+#cursor{position:absolute;width:34px;height:34px;transform:translate(-50%,-50%);background:#7ce9ce40;border:1px solid var(--mint);border-radius:100%}
+.rocker{display:grid;grid-template-rows:1fr 1fr;border-left:1px solid #35414a}
+.rocker button{background:#202a32;box-shadow:none;border-radius:0;color:#bed1da}
+.rocker button+button{border-top:1px solid #35414a}
+.rocker button:active:not(:disabled){transform:none}
+.mousebar{display:flex;gap:var(--gap);min-height:0}
+.mousebar button{flex:1;gap:6px;font-size:14px}
+.mousebar [data-click="1"],.mousebar [data-click="2"]{flex:1.42}
+.mousebar [data-click="4"],#drag:not(.on){background:#252f38;color:#c3d2dc}
+.mousebar svg{width:18px;height:18px;color:#a8c1c8}
+.mousebar svg .press{fill:var(--mint);stroke:none}
+#login{margin:auto;width:min(310px,95%);text-align:center}
+#login input{background:#263039;border:1px solid #445460;letter-spacing:8px;font-size:22px;text-align:center;user-select:auto}
+#login>*{display:block;width:100%;margin:12px auto}
+#login input,#login button{height:48px}
+#login small{color:var(--muted)}
+#toast{position:fixed;bottom:12%;left:50%;transform:translateX(-50%);width:max-content;max-width:90%;background:#f6e8d9;color:#392819;border-radius:12px;padding:12px 18px;box-shadow:0 5px 25px #0006;font-size:14px;pointer-events:none}
+@media(max-width:360px),(max-height:670px){
+  .row button{border-radius:6px}
+  .row .legend{display:none}
+  .brand{gap:8px}
+  .mousebar button{gap:3px;font-size:13px}
+  .mousebar svg{width:16px}
+}
+@media(min-width:560px){
+  #keyboard{grid-template-rows:.83fr repeat(5,minmax(0,1fr)) .86fr}
+  .row .special,.mods button,.navkeys button{font-size:clamp(11px,1.65vw,15px)}
+}
+@media(min-width:560px) and (orientation:landscape){
+  :root{--side:10px;--gap:clamp(3px,.5vw,7px);--rowgap:clamp(3px,1.2dvh,8px)}
+  main{max-width:1340px;min-height:260px;gap:clamp(5px,2dvh,15px);padding-top:max(4px,env(safe-area-inset-top));padding-bottom:max(8px,env(safe-area-inset-bottom))}
+  #app{grid-template-rows:minmax(0,1fr);grid-template-columns:minmax(0,2.56fr) minmax(0,1fr);gap:clamp(9px,1.6vw,22px)}
+  #keyboard{grid-template-rows:minmax(0,.85fr) repeat(5,minmax(0,1fr)) minmax(0,.86fr)}
+  header{min-height:32px}
+  #power{min-height:32px}
+  .row button{font-size:clamp(14px,2.05vw,21px)}
+  .row .number,.row .symbol{font-size:clamp(14px,2vw,20px)}
+  .row .special,.mods button,.navkeys button,.row.function button{font-size:clamp(10px,1.44vw,14px)}
+  .row .special svg{width:clamp(15px,2.4vw,21px)}
+  .row .legend{display:none}
+  .surface{grid-template-columns:minmax(0,1fr) clamp(32px,4.5vw,52px);border-radius:12px}
+  #mouse{grid-template-rows:minmax(0,1fr) clamp(70px,23dvh,105px)}
+  .mousebar{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:var(--rowgap) var(--gap)}
+  .mousebar button{font-size:13px;gap:4px}
+  .mousebar [data-click="2"]{grid-column:2;grid-row:1}
+  #pad{font-size:12px;gap:7px}
+  #pad span{display:block;text-align:center}
+  #pad .sep{display:none}
+}
+@media(max-height:345px) and (min-width:560px){
+  .function{margin-bottom:0}
+  .row button{border-radius:5px}
+  .mousebar svg{display:none}
+  #pad svg{display:none}
+}
+</style>
+<main>
+<header>
+  <div class="brand">
+    <h1><svg viewBox="0 0 24 24"><path d="M12 20V3m-3 3 3-3 3 3M12 17l-6-5V9m6 5 6-5V7"/><circle cx="6" cy="8" r="1.4"/><rect x="16.5" y="4" width="3" height="3"/><circle cx="12" cy="20" r="1.6"/></svg>USB 键鼠</h1>
+    <small role="status" id="state">连接中</small>
+  </div>
+  <button hidden id="power" class="go">启用键鼠</button>
+</header>
+<form id="login" hidden>
+  <h2>连接这台手机</h2><small>输入 chroot 终端显示的六位连接码</small>
+  <input id="pin" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" aria-label="连接码" required>
+  <button class="go">连接</button>
+</form>
+<div id="notice" hidden>启用后会暂时断开 USB 调试，退出键鼠可恢复。</div>
+<div id="app" hidden>
+  <section id="keyboard" aria-label="键盘"></section>
+  <section id="mouse" aria-label="鼠标">
+    <div class="surface">
+      <div id="pad" aria-label="触控板，单指移动，轻点左击，双指滚动">
+        <svg viewBox="0 0 24 24"><path d="M4 3 21 11l-7.7 1.9L10 21Z"/></svg>
+        <div><span>单指移动</span><span class="sep"> · </span><span>轻点左击</span><span class="sep"> · </span><span>双指滚动</span></div>
+        <i id="cursor" hidden></i>
+      </div>
+      <div class="rocker">
+        <button data-scroll="1" aria-label="向上滚动"><svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
+        <button data-scroll="-1" aria-label="向下滚动"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+      </div>
+    </div>
+    <div class="mousebar">
+      <button data-click="1"><svg viewBox="0 0 24 24"><rect x="4.5" y="2" width="15" height="20" rx="7"/><path d="M12 2v8M5 10h14"/><path class="press" d="M6 8.8A5.5 5.5 0 0 1 11 3.5v5.3z"/></svg>左键</button>
+      <button data-click="4">中键</button>
+      <button data-click="2"><svg viewBox="0 0 24 24"><rect x="4.5" y="2" width="15" height="20" rx="7"/><path d="M12 2v8M5 10h14"/><path class="press" d="M18 8.8A5.5 5.5 0 0 0 13 3.5v5.3z"/></svg>右键</button>
+      <button id="drag" aria-pressed="false">拖动</button>
+    </div>
+  </section>
+</div>
+<div role="status" id="toast" hidden></div>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let pin=location.hash.slice(1)||sessionStorage.getItem('usb-pin')||'';
+let ready=false, on=false, pending=false, mods=0, drag=false, timer, busy=false;
+if(location.hash){sessionStorage.setItem('usb-pin',pin);history.replaceState(null,'','/')}
+function message(t){$('toast').hidden=false;$('toast').textContent=t;clearTimeout(timer);timer=setTimeout(()=>$('toast').hidden=true,2600)}
+function login(){ready=false;$('notice').hidden=true;$('app').hidden=$('power').hidden=true;$('login').hidden=false;$('state').textContent='等待连接';$('state').className=''}
+function show(s){
+  on=s.on;ready=s.ready;pending=s.pending;
+  $('login').hidden=true;$('app').hidden=$('power').hidden=false;
+  $('state').textContent=ready?'已连接':on?'等待电脑识别':pending?'USB 配置已变更':'键鼠未启用';
+  $('state').className=ready?'live':'';
+  $('power').className=pending?'out':'go';$('power').textContent=pending?'退出键鼠':'启用键鼠';
+  $('notice').hidden=on;
+  if(!ready){mods=0;paintMods()}
+  setDrag(s.drag&&ready);
+}
+async function api(path,args=[]){
+  const res=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Pin':pin},body:JSON.stringify(args),cache:'no-store'});
+  const s=await res.json();
+  if(res.status===401){pin='';sessionStorage.removeItem('usb-pin');login()}
+  if(!res.ok)throw Error(s.error||'服务暂时不可用');
+  return s
+}
+async function refresh(){
+  if(!pin)return login();
+  if(busy)return;
+  try{let s=await api('state');if(!busy){show(s);sessionStorage.setItem('usb-pin',pin)}}
+  catch(e){ready=false;if(!pin||$('app').hidden){login();message(e.message)}else{$('state').className='';$('state').textContent='正在重新连接'}}
+}
+$('login').onsubmit=e=>{e.preventDefault();pin=$('pin').value.trim();refresh()};
+let queue=Promise.resolve();
+function send(path,args){
+  if(!ready||busy){message(on?'请等待电脑识别':'请先启用键鼠');return}
+  queue=queue.then(()=>api(path,args)).catch(e=>{message(e.message);refresh()});
+}
+$('power').onclick=async()=>{
+  if(busy)return;
+  busy=true;$('power').disabled=true;
+  try{await queue;show(await api(pending?'disable':'enable'))}catch(e){message(e.message)}
+  finally{busy=false;$('power').disabled=false;refresh()}
+};
+// Use the same USB usages in both layouts. Only the key positions change.
+const icons = {
+  Backspace:'M9 5h12v14H9l-7-7 7-7Zm3 4 6 6m0-6-6 6',
+  Enter:'M20 5v10H4m5-5-5 5 5 5',
+  Tab:'M3 12h14m-5-5 5 5-5 5M21 5v14',
+  Caps:'m3 12 9-9 9 9h-5v5H8v-5ZM8 21h8',
+  Shift:'m3 12 9-9 9 9h-5v8H8v-8Z',
+  Win:'M3 4h8v7H3ZM14 4h7v7h-7ZM3 14h8v7H3ZM14 14h7v7h-7Z',
+  Left:'M20 12H4m7-7-7 7 7 7', Right:'M4 12h16m-7-7 7 7-7 7',
+  Up:'M12 20V4m-7 7 7-7 7 7', Down:'M12 4v16m-7-7 7 7 7-7'
+};
+const wide=matchMedia('(min-width:560px)');
+const usages = {
+  Enter:40,Esc:41,Backspace:42,Tab:43,Space:44,Caps:57,PrtSc:70,Ins:73,Home:74,
+  PgUp:75,Del:76,End:77,PgDn:78,Right:79,Left:80,Down:81,Up:82,'单发':0
+};
+const bits={Ctrl:1,Shift:2,Alt:4,Win:8};
+const shifted={};
+const letters=s=>Array.from(s);
+letters('ABCDEFGHIJKLMNOPQRSTUVWXYZ').forEach((c,i)=>usages[c]=4+i);
+const digits=letters('1234567890');
+const symbols=['-','=','[',']','\\',';',"'",
+               String.fromCharCode(96),',','.','/'];
+const marks=['_','+','{','}','|',':','"','~','<','>','?'];
+digits.forEach((c,i)=>{usages[c]=30+i;shifted[c]='!@#$%^&*()'[i]});
+symbols.forEach((c,i)=>{usages[c]=45+i+(i>=5?1:0);shifted[c]=marks[i]});
+const functions=Array.from({length:12},(_,i)=>'F'+(i+1));
+functions.forEach((name,i)=>usages[name]=58+i);
+
+function key(code){
+  if(!ready||busy){message(on?'等待电脑识别':'请先启用键鼠');return}
+  send('key',[code,mods]);
+  mods=0;
+  paintMods();
+}
+
+function makeKey(item){
+  const [name,weight]=Array.isArray(item)?item:[item,1];
+  const b=document.createElement('button');
+  b.type='button';
+  b.dataset.name=name;
+  b.setAttribute('aria-label',name==='单发'?'单独发送选中的修饰键':name);
+  if(weight!==1)b.style.setProperty('--weight',weight);
+  if(name in bits){
+    b.dataset.bit=bits[name];
+    b.onclick=()=>{mods^=bits[name];paintMods()};
+  }else{
+    b.dataset.code=usages[name];
+    b.onclick=()=>key(usages[name]);
+  }
+  if(name in icons && !(wide.matches && ['Tab','Caps','Shift'].includes(name))){
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    const path=document.createElementNS(svg.namespaceURI,'path');
+    svg.setAttribute('viewBox','0 0 24 24');
+    path.setAttribute('d',icons[name]);
+    svg.appendChild(path);
+    b.appendChild(svg);
+  }else if(name in shifted){
+    b.className=digits.includes(name)?'number':'symbol';
+    const face=document.createElement('span'),mark=document.createElement('span');
+    mark.className='legend';
+    b.append(face,mark);
+    b.dataset.shift=shifted[name];
+  }else if(name!=='Space'){
+    b.textContent=name;
+  }
+  if(name.length>1)b.classList.add('special');
+  if(['Left','Down','Right','Up'].includes(name))b.classList.add('arr');
+  if(name==='Esc')b.classList.add('esc');
+  if(name==='Enter')b.classList.add('enter');
+  if(name==='Space')b.classList.add('space');
+  if(name==='单发')b.classList.add('single');
+  return b
+}
+
+function row(keys,style='',parent=$('keyboard')){
+  const el=document.createElement('div');
+  el.className='row '+style;
+  el.append(...keys.map(makeKey));
+  parent.appendChild(el);
+}
+function layout(){
+  const q=letters('QWERTYUIOP'),a=letters('ASDFGHJKL'),z=letters('ZXCVBNM');
+  const modsRow=['Ctrl','Win','Alt',['Space',3.8],['单发',1.15]];
+  const above=['Home','Up','End'],arrows=['Left','Down','Right'];
+  const aux=['Ins','PrtSc','PgUp','PgDn'];
+  $('keyboard').replaceChildren();
+  if(wide.matches){
+    row(['Esc',...functions,'Del'],'function');
+    row([symbols[7],...digits,'-','=',['Backspace',1.9]]);
+    row([['Tab',1.45],...q,'[',']',['\\',1.45]]);
+    row([['Caps',1.75],...a,';',"'",
+         ['Enter',2.15]]);
+    row([['Shift',2.25],...z,',','.','/',['Shift',2.65]]);
+    row([...modsRow,...above],'mods wideNav');
+    row([...aux,...arrows],'navkeys wideNav');
+  }else{
+    row(['Esc',...functions],'function');
+    row([...digits,['Backspace',1.45]]);
+    row([['Tab',1.15],...q]);
+    row([['Caps',1.35],...a,['Enter',1.55]]);
+    row([['Shift',1.53],...z,',','.','/']);
+    row([...modsRow,'Del'],'mods');
+    const group=document.createElement('div');
+    group.className='subkeys';
+    const more=document.createElement('div'),nav=document.createElement('div');
+    group.append(more,nav);
+    $('keyboard').appendChild(group);
+    row([symbols[7],...symbols.slice(0,7)],'',more);
+    row(aux,'navkeys',more);
+    row(above,'navkeys',nav);
+    row(arrows,'navkeys',nav);
+  }
+  paintMods();
+}
+function paintMods(){
+  const shift=!!(mods&bits.Shift);
+  for(const b of document.querySelectorAll('[data-bit]')){
+    const active=!!(mods&b.dataset.bit);
+    b.classList.toggle('on',active);
+    b.setAttribute('aria-pressed',String(active));
+  }
+  for(const b of document.querySelectorAll('[data-shift]')){
+    const {name,shift:mark}=b.dataset;
+    b.firstChild.textContent=shift?mark:name;
+    b.lastChild.textContent=shift?name:mark;
+    b.classList.toggle('shifted',shift);
+    b.setAttribute('aria-label',shift?mark:name);
+  }
+  $('keyboard').querySelector('.single').disabled=!mods;
+}
+function setDrag(value){
+  drag=value;
+  $('drag').classList.toggle('on',drag);
+  $('drag').setAttribute('aria-pressed',String(drag));
+  $('drag').textContent=drag?'松开':'拖动';
+}
+function release(){if(drag&&ready)send('mouse',[0,0,0,0]);setDrag(false)}
+wide.addEventListener('change',layout);
+layout();
+for(let b of document.querySelectorAll('[data-click]'))b.onclick=()=>{release();send('click',[+b.dataset.click])};
+for(let b of document.querySelectorAll('[data-scroll]'))b.onclick=()=>send('mouse',[+drag,0,0,+b.dataset.scroll]);
+$('drag').onclick=()=>{if(ready)setDrag(!drag);send('mouse',[+drag,0,0,0])};
+const pad=$('pad'),points=new Map();
+let tapped=false,startTime,dx=0,dy=0,scroll=0,frame=0;
+const clamp=n=>Math.max(-127,Math.min(127,Math.round(n)));
+function flush(){
+  cancelAnimationFrame(frame);frame=0;
+  let x=clamp(dx),y=clamp(dy),w=clamp(Math.trunc(scroll/22));
+  dx-=x;dy-=y;scroll-=22*w;
+  if((x||y||w)&&ready)send('mouse',[+drag,x,y,w]);
+  if(Math.abs(dx)>1||Math.abs(dy)>1||Math.abs(scroll)>=22)frame=requestAnimationFrame(flush)
+}
+pad.oncontextmenu=e=>e.preventDefault();
+pad.onpointerdown=e=>{
+  if(!ready){message(on?'等待电脑识别':'请先启用键鼠');return}
+  pad.setPointerCapture(e.pointerId);points.set(e.pointerId,{x:e.clientX,y:e.clientY,travel:0});
+  tapped=points.size===1;startTime=performance.now();scroll=0;cursorAt(e)
+};
+function cursorAt(e){const rect=pad.getBoundingClientRect();$('cursor').hidden=false;$('cursor').style.left=e.clientX-rect.left+'px';$('cursor').style.top=e.clientY-rect.top+'px'}
+pad.onpointermove=e=>{
+  const pt=points.get(e.pointerId);if(!pt)return;
+  let x=e.clientX-pt.x,y=e.clientY-pt.y;pt.x=e.clientX;pt.y=e.clientY;pt.travel+=Math.hypot(x,y);
+  if(pt.travel>5)tapped=false;
+  if(points.size>1)scroll-=y/points.size;
+  else if(!tapped||drag){dx+=x*1.65;dy+=y*1.65}
+  if(!frame)frame=requestAnimationFrame(flush);cursorAt(e)
+};
+pad.onpointercancel=pad.onpointerup=e=>{
+  if(!points.delete(e.pointerId))return;
+  flush();
+  if(!points.size){
+    $('cursor').hidden=true;
+    if(tapped&&e.type==='pointerup'&&performance.now()-startTime<330){if(drag)release();else send('click',[1])}
+    tapped=false;scroll=0
+  }
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden){release();mods=0;paintMods()}else refresh()});
+refresh();setInterval(()=>{if(!document.hidden)refresh()},1600)
+</script>
+</html>

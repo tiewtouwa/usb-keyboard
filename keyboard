@@ -1,0 +1,187 @@
+#!/usr/bin/python3 -B
+"""Local phone UI for the USB keyboard + mouse."""
+import argparse
+import fcntl
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import time
+
+from gadget import RUN, NAME, Devices, check, restore
+
+HOST = '127.0.0.1'
+PORT = 8765
+URL = f'http://{HOST}:{PORT}/'
+STOP = RUN / 'stop'
+LINK = RUN / 'url'
+HTML = Path(__file__).with_name('index.html')
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 2
+
+    def log_message(self, *args):
+        pass  # Never log keys, gestures or authentication codes.
+
+    def respond(self, data, status=200, mime='application/json'):
+        if not isinstance(data, bytes):
+            data = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Keyboard', '1')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header('Content-Type', mime + '; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != '/' or self.headers.get('Host') != self.server.address:
+            return self.respond({}, 404)
+        self.respond(HTML.read_bytes(), mime='text/html')
+
+    def do_POST(self):
+        server = self.server
+        if (self.headers.get('Host') != server.address or
+                self.headers.get('Origin') != 'http://' + server.address or
+                self.headers.get_content_type() != 'application/json'):
+            return self.respond({}, 403)
+        now = time.monotonic()
+        if now < server.retry_at:
+            return self.respond({'error': '请稍后重试'}, 429)
+        if not secrets.compare_digest(self.headers.get('X-Pin', '').encode(), server.pin.encode()):
+            server.retry_at = now + 1
+            return self.respond({'error': '请输入本次启动的六位连接码'}, 401)
+        d = server.devices
+        try:
+            length = int(self.headers.get('Content-Length', '-1'))
+            if not 2 <= length <= 128:
+                raise ValueError('请求长度错误')
+            args = json.loads(self.rfile.read(length))
+            if type(args) is not list or not all(type(n) is int for n in args):
+                raise ValueError('参数错误')
+            if self.path == '/key' and len(args) == 2:
+                d.key(*args)
+            elif self.path == '/mouse' and len(args) == 4:
+                d.mouse(*args)
+            elif self.path == '/click' and args in ([1], [2], [4]):
+                try:
+                    d.mouse(args[0], 0, 0, 0)
+                    time.sleep(.025)
+                finally:
+                    d.mouse(0, 0, 0, 0)
+            elif self.path == '/enable':
+                d.enable()
+            elif self.path == '/disable':
+                d.disable()
+            elif self.path != '/state':
+                return self.respond({}, 404)
+            result = d.status()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+            return self.respond({'error': str(e)}, 409)
+        self.respond(result)
+
+
+def serve(enable):
+    devices = Devices()
+    STOP.unlink(missing_ok=True)
+    with HTTPServer((HOST, PORT), Handler) as server:
+        server.address = f'{HOST}:{PORT}'
+        server.timeout = .25
+        server.devices = devices
+        server.retry_at = 0
+        server.pin = os.environ.pop('USB_KEYBOARD_PIN', '') or f'{secrets.randbelow(1000000):06d}'
+        if len(server.pin) != 6 or not server.pin.isdecimal():
+            raise ValueError('连接码需为六位数字')
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, lambda *_: STOP.touch())
+        try:
+            restore()
+            if enable:
+                devices.enable()
+            LINK.write_text(URL + '#' + server.pin)
+            print('请在手机浏览器打开', LINK.read_text(), flush=True)
+            while not STOP.exists():
+                server.handle_request()
+                devices.tick()
+        finally:
+            LINK.unlink(missing_ok=True)
+            devices.disable()
+            STOP.unlink(missing_ok=True)
+
+
+def try_lock(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description='在 Android chroot 中运行 USB 键盘和鼠标')
+    parser.add_argument('action', choices=['start','run','status','check','stop'], default='start', nargs='?')
+    parser.add_argument('--enable', action='store_true', help='启动时立即切到 USB 键鼠，会断开 USB 调试')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        sys.exit('请在手机 root chroot 中执行')
+    os.umask(0o077)
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    with (RUN / 'lock').open('a') as lock:
+        idle = try_lock(lock)
+        if args.action == 'stop':
+            if not idle:
+                STOP.touch()
+                for _ in range(100):
+                    time.sleep(.1)
+                    if try_lock(lock):
+                        break
+                else:
+                    sys.exit('服务正在退出，请稍后再检查状态')
+            restore()
+            LINK.unlink(missing_ok=True)
+            STOP.unlink(missing_ok=True)
+            print('服务已停止，当前 USB:', Devices().status()['mode'])
+        elif args.action == 'status' or not idle:
+            print('服务已停止' if idle else '服务运行中')
+            if not idle and LINK.exists():
+                print(LINK.read_text())
+            s = Devices().status()
+            print('USB:', s['mode'], s['state'])
+            if s['pending'] and s['mode'] == NAME:
+                print('键鼠已启用' if not idle else '键鼠待恢复，请运行 ./keyboard stop')
+            if args.action == 'check' and not idle:
+                sys.exit('检查前请先停止服务')
+        elif args.action == 'check':
+            check()
+        elif args.action == 'run':
+            serve(args.enable)
+        else:
+            LINK.unlink(missing_ok=True)
+            log = RUN / 'service.log'
+            cmd = [str(Path(__file__).resolve()), 'run']
+            if args.enable:
+                cmd.append('--enable')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            with log.open('w') as output:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output,
+                                        stderr=output, start_new_session=True)
+            for _ in range(100):
+                if proc.poll() is not None:
+                    sys.exit(log.read_text() or '启动失败')
+                if LINK.exists():
+                    print('请在手机浏览器打开', LINK.read_text())
+                    return
+                time.sleep(.05)
+            sys.exit('启动超时，请查看 ' + str(log))
+
+
+if __name__ == '__main__':
+    main()
