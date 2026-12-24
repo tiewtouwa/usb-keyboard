@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -B
 """Local phone UI for the USB keyboard + mouse."""
 import argparse
+import errno
 import fcntl
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -12,13 +13,15 @@ import subprocess
 import sys
 import time
 
-from gadget import RUN, NAME, Devices, check, restore
+from gadget import RUN, STATE, Devices, check, probe, restore
 
+# Keep bookmarks valid across restarts. Never fall back to a random or LAN port.
 HOST = '127.0.0.1'
 PORT = 8765
 URL = f'http://{HOST}:{PORT}/'
 STOP = RUN / 'stop'
 LINK = RUN / 'url'
+SELECTED = RUN / 'controller'
 HTML = Path(__file__).with_name('index.html')
 
 
@@ -92,7 +95,13 @@ class Handler(BaseHTTPRequestHandler):
 def serve(enable):
     devices = Devices()
     STOP.unlink(missing_ok=True)
-    with HTTPServer((HOST, PORT), Handler) as server:
+    try:
+        listener = HTTPServer((HOST, PORT), Handler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            sys.exit(f'固定端口 {HOST}:{PORT} 已被其他进程占用，请先释放该端口')
+        raise
+    with listener as server:
         server.address = f'{HOST}:{PORT}'
         server.timeout = .25
         server.devices = devices
@@ -106,13 +115,17 @@ def serve(enable):
             restore()
             if enable:
                 devices.enable()
+            SELECTED.write_text(devices.udc.name)
             LINK.write_text(URL + '#' + server.pin)
-            print('请在手机浏览器打开', LINK.read_text(), flush=True)
+            print('浏览器收藏地址', URL, flush=True)
+            if sys.stdout.isatty():
+                print('本次快捷链接', LINK.read_text())
             while not STOP.exists():
                 server.handle_request()
                 devices.tick()
         finally:
             LINK.unlink(missing_ok=True)
+            SELECTED.unlink(missing_ok=True)
             devices.disable()
             STOP.unlink(missing_ok=True)
 
@@ -127,13 +140,19 @@ def try_lock(lock):
 
 def main():
     parser = argparse.ArgumentParser(description='在 Android chroot 中运行 USB 键盘和鼠标')
-    parser.add_argument('action', choices=['start','run','status','check','stop'], default='start', nargs='?')
+    parser.add_argument('action', choices=['start','run','status','url','probe','check','stop'], default='start', nargs='?')
     parser.add_argument('--enable', action='store_true', help='启动时立即切到 USB 键鼠，会断开 USB 调试')
     args = parser.parse_args()
+    if args.action == 'url':
+        print(URL)
+        return
     if os.geteuid() != 0:
         sys.exit('请在手机 root chroot 中执行')
     os.umask(0o077)
     RUN.mkdir(mode=0o700, exist_ok=True)
+    if args.action == 'probe':
+        print(json.dumps(probe(), ensure_ascii=False, indent=2))
+        return
     with (RUN / 'lock').open('a') as lock:
         idle = try_lock(lock)
         if args.action == 'stop':
@@ -148,14 +167,22 @@ def main():
             restore()
             LINK.unlink(missing_ok=True)
             STOP.unlink(missing_ok=True)
-            print('服务已停止，当前 USB:', Devices().status()['mode'])
+            SELECTED.unlink(missing_ok=True)
+            print('服务已停止')
         elif args.action == 'status' or not idle:
             print('服务已停止' if idle else '服务运行中')
             if not idle and LINK.exists():
-                print(LINK.read_text())
-            s = Devices().status()
-            print('USB:', s['mode'], s['state'])
-            if s['pending'] and s['mode'] == NAME:
+                print('固定地址', URL)
+                print('本次快捷链接', LINK.read_text())
+            selected = SELECTED.read_text().strip() if not idle and SELECTED.exists() else None
+            devices = Devices(selected)
+            s = devices.status()
+            print('USB:', devices.udc.name, s['mode'], s['state'])
+            try:
+                saved = json.loads(STATE.read_text())
+            except FileNotFoundError:
+                saved = {}
+            if saved and s['mode'] == saved.get('gadget', 'g2'):
                 print('键鼠已启用' if not idle else '键鼠待恢复，请运行 ./keyboard stop')
             if args.action == 'check' and not idle:
                 sys.exit('检查前请先停止服务')
@@ -176,12 +203,16 @@ def main():
             for _ in range(100):
                 if proc.poll() is not None:
                     sys.exit(log.read_text() or '启动失败')
-                if LINK.exists():
-                    print('请在手机浏览器打开', LINK.read_text())
+                if LINK.exists() and LINK.read_text().startswith(URL + '#'):
+                    print('固定地址', URL)
+                    print('本次快捷链接', LINK.read_text())
                     return
                 time.sleep(.05)
             sys.exit('启动超时，请查看 ' + str(log))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+        sys.exit(str(error))

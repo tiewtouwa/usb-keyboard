@@ -1,16 +1,21 @@
 """Offline tests. These use regular files and a loopback-only mock USB server."""
 import http.client
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
+
+import gadget
 
 from gadget import Devices
 from http.server import HTTPServer
 
-Handler = runpy.run_path(str(Path(__file__).with_name('keyboard')))['Handler']
+cli = runpy.run_path(str(Path(__file__).with_name('keyboard')))
+Handler = cli['Handler']
 
 
 class FakeDevices(Devices):
@@ -86,3 +91,101 @@ class KeyboardTest(unittest.TestCase):
         self.assertEqual(self.post('/key', [4,0], pin='111111'), 401)
         self.assertEqual(self.post('/key', [4,0]), 429)
         self.assertFalse(self.devices.data(0))
+
+
+class DiscoveryTest(unittest.TestCase):
+    """A synthetic sysfs / configfs tree, with no calls to mount or real USB."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root = base / 'usb_gadget'
+        self.udcs = base / 'udcs'
+        self.udcs.mkdir()
+        self.root.mkdir()
+        self.add_controller('port.a')
+        for change in (patch.dict(os.environ, {'USB_KEYBOARD_CONFIGFS': str(base)}, clear=True),
+                       patch.object(gadget, 'UDCS', self.udcs),
+                       patch.object(gadget, 'RUN', base),
+                       patch.object(gadget, 'STATE', base / 'state.json'),
+                       patch.object(gadget, 'BOOT', base / 'boot')):
+            change.start()
+            self.addCleanup(change.stop)
+        gadget.BOOT.write_text('test-boot')
+
+    def add_controller(self, name):
+        d = self.udcs / name
+        d.mkdir()
+        (d / 'function').write_text('')
+        (d / 'state').write_text('not attached')
+        return d
+
+    def slot(self, name, config='c.1', bound=''):
+        g = self.root / name
+        cfg = g / 'configs' / config
+        cfg.mkdir(parents=True)
+        (cfg / 'MaxPower').write_text('2')
+        (g / 'functions').mkdir()
+        (g / 'UDC').write_text(bound)
+        for attr in ('idVendor', 'idProduct', 'bcdDevice'):
+            (g / attr).write_text('0x0000')
+        return g, cfg
+
+    def test_bookmark(self):
+        self.assertEqual(cli['URL'], 'http://127.0.0.1:8765/')
+
+    def test_detect_nonstandard_names(self):
+        self.slot('g1', bound='port.a')
+        spare, cfg = self.slot('keyboard_spare', 'device.9')
+        info = gadget.probe()
+        self.assertEqual((info['spare'], info['config']), (spare.name, cfg.name))
+        self.assertEqual(info['issues'], [])
+        self.assertEqual(gadget.settings(spare, cfg)['configs/device.9/MaxPower'], '100')
+        self.assertFalse(any((spare / 'functions').iterdir()))
+
+    def test_ambiguous_and_manual_selection(self):
+        self.add_controller('aux')
+        self.slot('g2')
+        self.slot('other')
+        self.assertEqual(len(gadget.probe()['issues']), 2)
+        os.environ.update(USB_KEYBOARD_UDC='aux', USB_KEYBOARD_GADGET='other')
+        result = gadget.probe()
+        self.assertEqual((result['udc'], result['spare']), ('aux', 'other'))
+        os.environ['USB_KEYBOARD_GADGET'] = '../other'
+        with self.assertRaises(RuntimeError):
+            gadget.idle_gadget(self.root)
+
+    def test_reject_primary_or_occupied(self):
+        self.slot('g1')
+        self.slot('busy', bound='port.a')
+        g, _ = self.slot('reserved')
+        (g / 'functions/ffs.adb').mkdir()
+        _, cfg = self.slot('linked')
+        (cfg / 'f1').symlink_to('missing')
+        for name in ('', 'g1', 'busy', 'reserved', 'linked'):
+            os.environ['USB_KEYBOARD_GADGET'] = name
+            with self.assertRaises(RuntimeError):
+                gadget.idle_gadget(self.root)
+
+    def test_active_storage_never_unbound(self):
+        old, cfg = self.slot('main', bound='port.a')
+        (cfg / 'f1').symlink_to(old / 'functions/mass_storage.0')
+        self.slot('spare')
+        with self.assertRaisesRegex(RuntimeError, '虚拟 U 盘'):
+            Devices().enable()
+        self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
+        self.assertFalse(gadget.STATE.exists())
+
+    def test_restore_after_open_failure(self):
+        old, _ = self.slot('main', bound='port.a')
+        spare, cfg = self.slot('backup', 'usb.7')
+        with patch.object(gadget, 'setup', return_value=[(1, 2)]), \
+             patch.object(gadget, 'open_device', side_effect=OSError('device missing')):
+            with self.assertRaisesRegex(OSError, 'device missing'):
+                Devices().enable()
+        self.assertEqual(gadget.read(old / 'UDC'), 'port.a')
+        self.assertEqual(gadget.read(spare / 'UDC'), '')
+        self.assertEqual(gadget.read(cfg / 'MaxPower'), '2')
+        self.assertEqual(gadget.read(spare / 'idProduct'), '0x0000')
+        self.assertFalse(gadget.STATE.exists())

@@ -7,15 +7,10 @@ import select
 import stat
 import subprocess
 import time
+import tempfile
 
 RUN = Path('/run/usb-keyboard')
 STATE = RUN / 'restore.json'
-# Android pre-creates a second gadget. Never create/remove gadget roots here.
-NAME = 'g2'
-CFG = 'configs/b.1'
-SETTINGS = {'idVendor': '0x1d6b', 'idProduct': '0x0104',
-            'bcdDevice': '0x0101', CFG + '/MaxPower': '100',
-            'strings/0x409/product': 'USB Keyboard and Mouse'}
 UDCS = Path('/sys/class/udc')
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 # Boot keyboard: 8 modifier bits, reserved byte, six key slots and LED output.
@@ -47,26 +42,44 @@ def put(path, value):
 
 
 @contextmanager
-def configfs():
+def configfs(base_override=None):
+    custom = base_override or os.environ.get('USB_KEYBOARD_CONFIGFS')
+    if custom:
+        base = Path(custom)
+        if not base.is_absolute() or not (base / 'usb_gadget').is_dir():
+            raise RuntimeError('USB_KEYBOARD_CONFIGFS 必须指向包含 usb_gadget 的 ConfigFS 挂载点')
+        yield base / 'usb_gadget'
+        return
     for base in (Path('/config'), Path('/sys/kernel/config')):
         if (base / 'usb_gadget').is_dir():
             yield base / 'usb_gadget'
             return
-    base = RUN / 'config'
-    base.mkdir(exist_ok=True)
-    if not (base / 'usb_gadget').is_dir():
+    # Each invocation gets its own mount so a concurrent probe cannot unmount
+    # the configuration being used by the web service.
+    base = Path(tempfile.mkdtemp(prefix='cfg-', dir=RUN))
+    try:
         subprocess.run(['mount', '-t', 'configfs', '-o', 'nosuid,nodev,noexec',
                         'configfs', str(base)], check=True)
-    try:
-        yield base / 'usb_gadget'
+        try:
+            if not (base / 'usb_gadget').is_dir():
+                raise RuntimeError('内核未提供 USB Gadget ConfigFS')
+            yield base / 'usb_gadget'
+        finally:
+            subprocess.run(['umount', str(base)], check=True)
     finally:
-        subprocess.run(['umount', str(base)], check=True)
+        if not base.is_mount():
+            base.rmdir()
 
 
-def controller():
-    devices = list(UDCS.iterdir())
-    if len(devices) != 1:
-        raise RuntimeError('需要一个可用的 USB 设备控制器')
+def controller(name=None):
+    devices = list(UDCS.iterdir()) if UDCS.is_dir() else []
+    name = name or os.environ.get('USB_KEYBOARD_UDC')
+    if name:
+        devices = [dev for dev in devices if dev.name == name]
+    if not devices:
+        raise RuntimeError('未找到匹配的 USB 设备控制器，请检查 /sys/class/udc 和数据线模式')
+    if len(devices) > 1:
+        raise RuntimeError('检测到多个控制器，请用 USB_KEYBOARD_UDC 指定 probe 中的名称')
     return devices[0]
 
 
@@ -77,18 +90,80 @@ def active(root, udc):
     return None
 
 
+def spare_config(gadget):
+    """Return the only empty configuration, leaving populated gadgets alone."""
+    if (not (gadget / 'configs').is_dir() or not (gadget / 'functions').is_dir()
+            or read(gadget / 'UDC') or any((gadget / 'functions').iterdir())):
+        return None
+    configs = list((gadget / 'configs').iterdir())
+    if len(configs) != 1 or not configs[0].is_dir():
+        return None
+    if any(p.is_symlink() for p in configs[0].iterdir()):
+        return None
+    return configs[0]
+
+
 def idle_gadget(root):
-    g = root / NAME
-    if (not (g / CFG).is_dir() or read(g / 'UDC') or
-            any((g / 'functions').iterdir()) or
-            list((g / 'configs').iterdir()) != [g / CFG] or
-            any(p.is_symlink() for p in (g / CFG).iterdir())):
-        raise RuntimeError('备用 USB 配置 g2 不存在或已被占用')
-    return g
+    """Reuse a spare. Removing a gadget root can break Android USB reporting."""
+    name = os.environ.get('USB_KEYBOARD_GADGET')
+    candidates = []
+    for g in root.iterdir():
+        if (name and g.name != name) or g.name == 'g1':
+            continue
+        cfg = spare_config(g)
+        if cfg is not None:
+            candidates.append((g, cfg))
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        raise RuntimeError('多个空闲 Gadget，请用 USB_KEYBOARD_GADGET 指定 probe 中的备用名称')
+    raise RuntimeError('无匹配的空闲备用 Gadget，不能使用主配置 g1 或已占用的配置')
 
 
-def setup(gadget):
-    cfg = gadget / CFG
+def uses_storage(gadget):
+    return any(link.is_symlink() and 'mass_storage' in os.readlink(link)
+               for link in (gadget / 'configs').glob('*/*'))
+
+
+def probe():
+    """Inspect names and bindings without writing USB attributes or reading serials."""
+    info = {'controllers': [], 'gadgets': [], 'issues': []}
+    if UDCS.is_dir():
+        for dev in sorted(UDCS.iterdir()):
+            info['controllers'].append(dict(name=dev.name, mode=read(dev / 'function'),
+                                            state=read(dev / 'state')))
+    try:
+        info['udc'] = controller().name
+    except RuntimeError as error:
+        info['issues'].append(str(error))
+    with configfs() as root:
+        info['configfs'] = ('temporary' if root.parent.parent == RUN else str(root.parent))
+        for g in sorted(root.iterdir()):
+            cfg = spare_config(g)
+            info['gadgets'].append(dict(name=g.name, bound=read(g / 'UDC'),
+                                        configs=[c.name for c in (g / 'configs').iterdir()],
+                                        empty_config=cfg.name if cfg else None,
+                                        mass_storage=uses_storage(g)))
+        try:
+            g, cfg = idle_gadget(root)
+            info['spare'] = g.name
+            info['config'] = cfg.name
+        except RuntimeError as error:
+            info['issues'].append(str(error))
+    return info
+
+
+def settings(gadget, cfg):
+    # Test VID/PID for local development, not a commercial allocation.
+    values = {'idVendor': '0x1d6b', 'idProduct': '0x0104', 'bcdDevice': '0x0101',
+              str(cfg.relative_to(gadget) / 'MaxPower'): '100'}
+    product = 'strings/0x409/product'
+    if (gadget / product).is_file() and read(gadget / product):
+        values[product] = 'USB Keyboard and Mouse'
+    return values
+
+
+def setup(gadget, cfg):
     devs = []
     for name, protocol, length, desc in FUNCTIONS:
         fn = gadget / 'functions' / name
@@ -106,8 +181,7 @@ def setup(gadget):
     return devs
 
 
-def cleanup(gadget):
-    cfg = gadget / CFG
+def cleanup(gadget, cfg):
     for name, *_ in FUNCTIONS:
         (cfg / name).unlink(missing_ok=True)
         fn = gadget / 'functions' / name
@@ -120,11 +194,12 @@ def check():
         udc = controller()
         old = active(root, udc)
         print(udc.name, read(udc / 'state'), '当前 USB:', old.name if old else '空闲')
-        test = idle_gadget(root)
+        test, cfg = idle_gadget(root)
+        print('空闲 USB 配置:', cfg.relative_to(root))
         try:
-            print('键盘和鼠标设备号:', setup(test))
+            print('键盘和鼠标设备号:', setup(test, cfg))
         finally:
-            cleanup(test)
+            cleanup(test, cfg)
         if active(root, udc) != old:
             raise RuntimeError('检测时 USB 模式发生变化')
         print('两个 HID 描述符均已写入并回读，未切换 USB。')
@@ -168,8 +243,10 @@ def restore():
         return
     data = json.loads(STATE.read_text())
     if data['boot'] == read(BOOT):
-        with configfs() as root:
-            gadget = root / NAME
+        with configfs(data.get('configfs')) as root:
+            # Older restore records used g2/configs/b.1 exclusively.
+            gadget = root / data.get('gadget', 'g2')
+            cfg = gadget / 'configs' / data.get('config', 'b.1')
             udc = UDCS / data['udc']
             if gadget.exists() and read(gadget / 'UDC') == udc.name:
                 put(gadget / 'UDC', '')
@@ -186,7 +263,7 @@ def restore():
                             if attempt == 7:
                                 raise
                             time.sleep(.15)
-            cleanup(gadget)
+            cleanup(gadget, cfg)
             for path, value in data['original'].items():
                 if read(gadget / path) != value:
                     put(gadget / path, value)
@@ -196,15 +273,16 @@ def restore():
 
 
 class Devices:
-    def __init__(self):
-        self.udc = controller()
+    def __init__(self, udc=None):
+        self.udc = controller(udc)
         self.fds = []
+        self.name = None
         self.drag_until = 0
 
     def status(self):
         mode = read(self.udc / 'function')
         state = read(self.udc / 'state')
-        on = bool(self.fds) and mode == NAME
+        on = bool(self.fds) and mode == self.name
         return dict(on=on, ready=on and state == 'configured', state=state,
                     mode=mode, drag=bool(self.drag_until), pending=STATE.exists())
 
@@ -214,20 +292,24 @@ class Devices:
         self.disable()
         try:
             with configfs() as root:
-                gadget = idle_gadget(root)
-                original = {path: read(gadget / path) for path in SETTINGS}
+                gadget, cfg = idle_gadget(root)
+                self.name = gadget.name
+                values = settings(gadget, cfg)
+                original = {path: read(gadget / path) for path in values}
                 old = active(root, self.udc)
-                if old:
-                    for link in (old / 'configs').glob('*/*'):
-                        if link.is_symlink() and 'mass_storage' in os.readlink(link):
-                            raise RuntimeError('虚拟 U 盘正在使用，请先在电脑上安全弹出并关闭 U 盘模式')
+                if old and uses_storage(old):
+                    raise RuntimeError('虚拟 U 盘正在使用，请先在电脑上安全弹出并关闭 U 盘模式')
                 temp = STATE.with_suffix('.tmp')
-                temp.write_text(json.dumps(dict(boot=read(BOOT), udc=self.udc.name,
-                                                old=old.name if old else None, original=original)))
+                temp.write_text(json.dumps({
+                    'boot': read(BOOT), 'udc': self.udc.name,
+                    'gadget': gadget.name, 'config': cfg.name,
+                    'configfs': os.environ.get('USB_KEYBOARD_CONFIGFS'),
+                    'old': old.name if old else None, 'original': original,
+                }))
                 temp.replace(STATE)
-                for path, value in SETTINGS.items():
+                for path, value in values.items():
                     put(gadget / path, value)
-                numbers = setup(gadget)
+                numbers = setup(gadget, cfg)
                 if active(root, self.udc) != old:
                     raise RuntimeError('Android 正在切换 USB，请稍后再试')
                 if old:
